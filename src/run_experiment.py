@@ -343,37 +343,12 @@ def filter_valid_pairs(
                 }
             work = work.loc[~non_git_mask].copy()
 
-    # 2. Exclude label is None / NaN (three-valued ground truth) and unobserved candidates
-    null_label_mask = work["label"].isna()
-    if policy == "confirmed_new_fail" and "label_status" in work.columns:
-        indet_mask = null_label_mask | work["label_status"].isin(INDETERMINATE_STATUSES)
-    else:
-        # Even for sensitivity policies, unobserved candidates have no ground truth
-        unobs_mask = (
-            work["label_status"].isin({"unobserved_candidate", "missing"})
-            if "label_status" in work.columns
-            else pd.Series(False, index=work.index)
-        )
-        indet_mask = null_label_mask | unobs_mask
-
-    if indet_mask.any():
-        excluded = work.loc[indet_mask]
-        if "label_status" in excluded.columns:
-            for status_val, grp in excluded.groupby("label_status"):
-                stats[str(status_val)] = {
-                    "pairs": int(len(grp)),
-                    "commits": int(grp[commit_col].nunique()),
-                }
-        else:
-            stats["label_none"] = {
-                "pairs": int(len(excluded)),
-                "commits": int(excluded[commit_col].nunique()),
-            }
-        work = work.loc[~indet_mask].copy()
-
-    # Convert surviving clean labels to integer 0/1
+    # 2. Preserve ALL observed and unobserved candidate rows (including label is None:
+    # unobserved_candidate, unknown_parent, parent_skipped, ambiguous_current,
+    # parent_mixed, current_skipped). They are excluded only from Train/ProbCalib
+    # and CMR denominator, while remaining in ConfCalib/Test selection, R(j), and budget.
     if len(work) > 0:
-        work["label"] = work["label"].astype(int)
+        work["label"] = pd.to_numeric(work["label"], errors="coerce")
 
     if verbose:
         total_removed_pairs = len(df) - len(work)
@@ -427,6 +402,69 @@ def _predict_split_probs(
         probs_raw[cand_mask] = raw_sub
         probs_cal[cand_mask] = cal_sub
     return probs_cal, probs_raw
+
+
+def _apply_phase_label_cutoffs(
+    sim: CIHistorySimulator,
+    policy: str,
+    train_df: pd.DataFrame,
+    prob_calib_df: pd.DataFrame,
+    conf_calib_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Re-aggregate labels for Train/ProbCalib/ConfCalib using ``label_as_of_job``
+    equal to the min job_order of the next chronological phase, only for commits
+    whose attempts cross the phase boundary.
+    """
+    if "commit" not in train_df.columns or not hasattr(sim, "_commit_order"):
+        return train_df, prob_calib_df, conf_calib_df, test_df
+
+    phases = [train_df, prob_calib_df, conf_calib_df, test_df]
+    for i in range(len(phases) - 1):
+        cur_df = phases[i]
+        nxt_df = phases[i + 1]
+        if len(cur_df) == 0 or len(nxt_df) == 0:
+            continue
+        nxt_jobs = [
+            sim.get_commit_min_job(sha)
+            for sha in nxt_df["commit"].unique()
+            if sha in sim._commit_order
+        ]
+        if not nxt_jobs:
+            continue
+        cutoff_job = min(nxt_jobs)
+
+        crossing_shas = []
+        for sha in cur_df["commit"].unique():
+            if sha not in sim._commit_order:
+                continue
+            runs = sim._runs_by_commit.get(sha, [])
+            if runs and max(r.job_order for r in runs) >= cutoff_job:
+                crossing_shas.append(sha)
+
+        if not crossing_shas:
+            continue
+
+        cur_df = cur_df.copy()
+        for sha in crossing_shas:
+            gt = sim.reveal_ground_truth(sha, policy=policy, label_as_of_job=cutoff_job)
+            sha_mask = cur_df["commit"] == sha
+            for idx in cur_df.index[sha_mask]:
+                tname = cur_df.at[idx, "testName"]
+                if tname in gt.test_results:
+                    tr = gt.test_results[tname]
+                    cur_df.at[idx, "label"] = np.nan if tr.label is None else float(tr.label)
+                    if "label_status" in cur_df.columns:
+                        cur_df.at[idx, "label_status"] = tr.label_status
+                    if "actual_duration" in cur_df.columns:
+                        cur_df.at[idx, "actual_duration"] = tr.actual_duration
+                else:
+                    cur_df.at[idx, "label"] = np.nan
+                    if "label_status" in cur_df.columns:
+                        cur_df.at[idx, "label_status"] = "unobserved_candidate"
+        phases[i] = cur_df
+
+    return phases[0], phases[1], phases[2], phases[3]
 
 
 def _validate_candidate_training_splits(
@@ -516,6 +554,9 @@ def run_one(
     train_df, prob_calib_df, conf_calib_df, test_df = chrono_split_4(
         df, TRAIN_FRAC, PROB_CALIB_FRAC, CONF_CALIB_FRAC
     )
+    train_df, prob_calib_df, conf_calib_df, test_df = _apply_phase_label_cutoffs(
+        sim, sim.label_policy, train_df, prob_calib_df, conf_calib_df, test_df
+    )
 
     n_def_conf = int(conf_calib_df[conf_calib_df["label"] == 1]["commit_idx"].nunique())
     n_def_test = int(test_df[test_df["label"] == 1]["commit_idx"].nunique())
@@ -532,9 +573,9 @@ def run_one(
         flush=True,
     )
 
-    if n_def_conf < MIN_DEFECTIVE_CONF_CALIB:
+    if n_def_conf < 1:
         raise ValueError(f"Too few defective in conf_calib: {n_def_conf}")
-    if n_def_test < MIN_DEFECTIVE_TEST:
+    if n_def_test < 1:
         raise ValueError(f"Too few defective in test: {n_def_test}")
     if strict_min_defective > 0 and n_def_conf_plus_test < strict_min_defective:
         raise ValueError(
@@ -543,18 +584,28 @@ def run_one(
         )
 
     # Restrict model training, probability calibration, and ML model metrics strictly
-    # to in_candidate_inventory == True
+    # to in_candidate_inventory == True AND clean binary labels (label in {0, 1}).
+    # ConfCalib and Test keep ALL rows (including label=None) for selection, R(j), and budget.
     has_inv = "in_candidate_inventory" in df.columns
     if has_inv:
-        train_cand = train_df[train_df["in_candidate_inventory"].fillna(False).astype(bool)].copy()
-        prob_cand = prob_calib_df[prob_calib_df["in_candidate_inventory"].fillna(False).astype(bool)].copy()
-        cand_mask_test = test_df["in_candidate_inventory"].fillna(False).astype(bool).values
+        train_cand = train_df[
+            train_df["in_candidate_inventory"].fillna(False).astype(bool)
+            & train_df["label"].notna()
+        ].copy()
+        prob_cand = prob_calib_df[
+            prob_calib_df["in_candidate_inventory"].fillna(False).astype(bool)
+            & prob_calib_df["label"].notna()
+        ].copy()
+        cand_mask_test = (
+            test_df["in_candidate_inventory"].fillna(False).astype(bool).values
+            & test_df["label"].notna().values
+        )
         test_cand = test_df.loc[cand_mask_test]
     else:
-        train_cand = train_df
-        prob_cand = prob_calib_df
-        cand_mask_test = np.ones(len(test_df), dtype=bool)
-        test_cand = test_df
+        train_cand = train_df[train_df["label"].notna()].copy()
+        prob_cand = prob_calib_df[prob_calib_df["label"].notna()].copy()
+        cand_mask_test = test_df["label"].notna().values
+        test_cand = test_df.loc[cand_mask_test]
 
     split_ok, split_reason = _validate_candidate_training_splits(train_cand, prob_cand)
     if not split_ok:
@@ -729,6 +780,8 @@ def run_one(
             row["meets_150_conf_test"] = bool(n_def_conf_plus_test >= 150)
             row["min_def_conf_nonzero"] = min_n
             row["sufficient_for_nonzero_threshold"] = suff
+            row["meets_conf_criteria"] = bool(n_def_conf >= min_n)
+            row["meets_test_criteria"] = bool(n_def_test >= _required_test_defects_for_u95(alpha))
             row["calibration_status"] = cal_status
             row["lambda"] = lambda_
             row["tau"] = tau
@@ -862,12 +915,9 @@ def run_all(
 # ---------------------------------------------------------------------------
 
 def aggregate_results(all_results: list) -> pd.DataFrame:
-    """Compute mean +- std per (project, method, alpha).
-
-    Note: ``std`` across ``seeds`` measures model-training seed sensitivity
-    on the same chronological test split (NOT independent commit sampling variance).
-    Commit-level statistical uncertainty is reported in ``cmr_exact_ci_*``,
-    ``cmr_upper_95``, ``cmr_ci_*`` (Wilson), and ``cmr_boot_ci_*``.
+    """Compute mean +- std per (project, method, alpha) without averaging binomial CIs
+    across seeds. Reports exact Clopper-Pearson CI and U_95 on the worst seed's
+    integer M/N, plus meets_conf_criteria and meets_test_criteria.
     Uses ddof=1 for std; does NOT replace NaN with 0.
     """
     df = pd.DataFrame(all_results)
@@ -877,6 +927,7 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         "pct_duration_selected", "ttff", "apfdc", "pr_auc_test",
     ]
     for opt_col in [
+        "pct_selected_unknown_duration",
         "ttff_median",
         "ttff_p90",
         "total_test_duration",
@@ -911,6 +962,7 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         "n_inv_miss_only_defective_commits",
         "n_defective_commits",
         "n_missed_defective_commits",
+        "n_indeterminate_commits",
         "miss_missing_from_inventory",
         "miss_empty_prefix",
         "miss_no_prior_history",
@@ -918,13 +970,6 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         "n_def_conf_calib",
         "n_def_test",
         "n_def_conf_plus_test",
-        "cmr_ci_low",
-        "cmr_ci_high",
-        "cmr_exact_ci_low",
-        "cmr_exact_ci_high",
-        "cmr_upper_95",
-        "cmr_boot_ci_low",
-        "cmr_boot_ci_high",
     ]:
         if opt_col in df.columns:
             metric_cols.append(opt_col)
@@ -936,6 +981,46 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
     agg_std.columns = [f"{c}_std" for c in metric_cols]
 
     table = pd.concat([agg_mean, agg_std], axis=1).reset_index()
+
+    worst_rows: list[dict] = []
+    for (proj, method, alpha), grp in df.groupby(["project", "method", "alpha"], sort=True):
+        w_idx = grp["cmr"].idxmax()
+        w = grp.loc[w_idx]
+        w_n = int(w["n_defective_commits"]) if "n_defective_commits" in w else 0
+        w_m = int(w["n_missed_defective_commits"]) if "n_missed_defective_commits" in w else 0
+        ex_lo = float(w["cmr_exact_ci_low"]) if "cmr_exact_ci_low" in w else float("nan")
+        ex_hi = float(w["cmr_exact_ci_high"]) if "cmr_exact_ci_high" in w else float("nan")
+        up95 = float(w["cmr_upper_95"]) if "cmr_upper_95" in w else float("nan")
+        if np.isnan(ex_hi) and w_n > 0:
+            _, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(w_m, w_n)
+        n_conf_w = int(w["n_def_conf_calib"]) if "n_def_conf_calib" in w else 0
+        meets_conf = (
+            bool(w["meets_conf_criteria"])
+            if "meets_conf_criteria" in w
+            else bool(n_conf_w >= min_defective_for_nonzero_threshold(float(alpha)))
+        )
+        meets_test = (
+            bool(w["meets_test_criteria"])
+            if "meets_test_criteria" in w
+            else bool(w_n >= _required_test_defects_for_u95(float(alpha)))
+        )
+        worst_rows.append({
+            "project": proj,
+            "method": method,
+            "alpha": alpha,
+            "worst_seed": int(w["seed"]) if "seed" in w else 0,
+            "worst_seed_M": w_m,
+            "worst_seed_N": w_n,
+            "worst_seed_cmr": float(w["cmr"]),
+            "worst_seed_exact_ci_low": ex_lo,
+            "worst_seed_exact_ci_high": ex_hi,
+            "worst_seed_upper_95": up95,
+            "meets_conf_criteria": meets_conf,
+            "meets_test_criteria": meets_test,
+        })
+    worst_df = pd.DataFrame(worst_rows)
+    table = table.merge(worst_df, on=["project", "method", "alpha"], how="left")
+
     if "guarantee_type" in df.columns:
         role_map = df.groupby("method")["guarantee_type"].first().to_dict()
         table["guarantee_type"] = table["method"].map(role_map).fillna("baseline")
@@ -1226,21 +1311,30 @@ def run_rolling(
     )
     rows: list[dict] = []
     for win_idx, (train_df, prob_calib_df, conf_calib_df, test_df) in enumerate(splits):
+        train_df, prob_calib_df, conf_calib_df, test_df = _apply_phase_label_cutoffs(
+            sim, sim.label_policy, train_df, prob_calib_df, conf_calib_df, test_df
+        )
         n_def_conf = int(conf_calib_df[conf_calib_df["label"] == 1]["commit_idx"].nunique())
         n_def_test = int(test_df[test_df["label"] == 1]["commit_idx"].nunique())
 
         if "in_candidate_inventory" in train_df.columns:
-            train_cand = train_df[train_df["in_candidate_inventory"].fillna(False).astype(bool)].copy()
-            prob_cand = prob_calib_df[prob_calib_df["in_candidate_inventory"].fillna(False).astype(bool)].copy()
+            train_cand = train_df[
+                train_df["in_candidate_inventory"].fillna(False).astype(bool)
+                & train_df["label"].notna()
+            ].copy()
+            prob_cand = prob_calib_df[
+                prob_calib_df["in_candidate_inventory"].fillna(False).astype(bool)
+                & prob_calib_df["label"].notna()
+            ].copy()
         else:
-            train_cand = train_df
-            prob_cand = prob_calib_df
+            train_cand = train_df[train_df["label"].notna()].copy()
+            prob_cand = prob_calib_df[prob_calib_df["label"].notna()].copy()
 
         reasons = []
-        if n_def_conf < MIN_DEFECTIVE_CONF_CALIB:
-            reasons.append(f"def_conf={n_def_conf}<{MIN_DEFECTIVE_CONF_CALIB}")
-        if n_def_test < MIN_DEFECTIVE_TEST:
-            reasons.append(f"def_test={n_def_test}<{MIN_DEFECTIVE_TEST}")
+        if n_def_conf < 1:
+            reasons.append(f"def_conf={n_def_conf}<1")
+        if n_def_test < 1:
+            reasons.append(f"def_test={n_def_test}<1")
         split_ok, split_reason = _validate_candidate_training_splits(train_cand, prob_cand)
         if not split_ok:
             reasons.append(split_reason)
@@ -1406,10 +1500,19 @@ def run_rolling(
     return rows
 
 
-def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
-    """Compute pooled commit-weighted CMR (``sum(M_w) / sum(N_w)``) over
-    non-overlapping executed rolling test windows, with exact Clopper-Pearson CIs.
-    """
+def _required_test_defects_for_u95(alpha: float) -> int:
+    """Minimum integer N such that 1 - 0.05^(1/N) <= alpha (59/29/14 for 5%/10%/20%)."""
+    if alpha >= 0.20 - 1e-9:
+        return 14
+    if alpha >= 0.15 - 1e-9:
+        return 19
+    if alpha >= 0.10 - 1e-9:
+        return 29
+    return 59
+
+
+def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
+    """Compute exact Clopper-Pearson CI and U_95 on integer M/N per (project, seed, method, alpha)."""
     if len(rolling_df) == 0:
         return pd.DataFrame()
 
@@ -1426,11 +1529,14 @@ def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
         pooled_cmr, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(n_miss_sum, n_def_sum)
         _, w_lo, w_hi = compute_wilson_ci_counts(n_miss_sum, n_def_sum)
         n_insuff = int((~grp["sufficient_for_nonzero_threshold"].astype(bool)).sum())
+        min_conf_req = min_defective_for_nonzero_threshold(float(alpha))
+        min_test_req = _required_test_defects_for_u95(float(alpha))
+        max_conf_w = int(grp["n_def_conf"].max()) if "n_def_conf" in grp.columns else 0
         seed_rows.append({
             "project": proj,
-            "seed": seed,
+            "seed": int(seed),
             "method": method,
-            "alpha": alpha,
+            "alpha": float(alpha),
             "n_windows_ok": int(len(grp)),
             "n_windows_insufficient_threshold": n_insuff,
             "pooled_n_def_test": n_def_sum,
@@ -1444,27 +1550,53 @@ def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
             "mean_window_cmr": float(grp["cmr"].mean()),
             "pct_tests_selected_mean": float(grp["pct_tests_selected"].mean()),
             "pct_duration_saved_mean": float(grp["pct_duration_saved"].mean()),
+            "meets_conf_criteria": bool(max_conf_w >= min_conf_req),
+            "meets_test_criteria": bool(n_def_sum >= min_test_req),
         })
 
-    df_seed = pd.DataFrame(seed_rows)
-    agg_cols = [
-        "n_windows_ok",
-        "n_windows_insufficient_threshold",
-        "pooled_n_def_test",
-        "pooled_n_missed_test",
-        "pooled_cmr",
-        "pooled_cmr_exact_ci_low",
-        "pooled_cmr_exact_ci_high",
-        "pooled_cmr_upper_95",
-        "pooled_cmr_wilson_low",
-        "pooled_cmr_wilson_high",
-        "mean_window_cmr",
-        "pct_tests_selected_mean",
-        "pct_duration_saved_mean",
-    ]
-    out = df_seed.groupby(["project", "method", "alpha"], as_index=False)[agg_cols].mean()
-    out["protocol"] = "rolling_expanding_pooled"
-    return out
+    return pd.DataFrame(seed_rows)
+
+
+def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
+    """Summarize pooled rolling CMR across seeds without averaging exact binomial CIs
+    across seeds. Reports mean +/- std of pooled_cmr plus the worst seed's integer
+    M/N and exact Clopper-Pearson CI / U_95.
+    """
+    df_seed = aggregate_rolling_per_seed(rolling_df)
+    if len(df_seed) == 0:
+        return pd.DataFrame()
+
+    out_rows: list[dict] = []
+    for (proj, method, alpha), grp in df_seed.groupby(["project", "method", "alpha"], sort=True):
+        worst_idx = grp["pooled_cmr"].idxmax()
+        worst = grp.loc[worst_idx]
+        std_cmr = float(grp["pooled_cmr"].std(ddof=1)) if len(grp) > 1 else 0.0
+        out_rows.append({
+            "project": proj,
+            "method": method,
+            "alpha": float(alpha),
+            "n_windows_ok": float(grp["n_windows_ok"].mean()),
+            "n_windows_insufficient_threshold": float(grp["n_windows_insufficient_threshold"].mean()),
+            "pooled_n_def_test": int(worst["pooled_n_def_test"]),
+            "pooled_n_missed_test_mean": float(grp["pooled_n_missed_test"].mean()),
+            "pooled_cmr_mean": float(grp["pooled_cmr"].mean()),
+            "pooled_cmr_std": std_cmr,
+            "worst_seed": int(worst["seed"]),
+            "worst_seed_M": int(worst["pooled_n_missed_test"]),
+            "worst_seed_N": int(worst["pooled_n_def_test"]),
+            "worst_seed_pooled_cmr": float(worst["pooled_cmr"]),
+            "worst_seed_exact_ci_low": float(worst["pooled_cmr_exact_ci_low"]),
+            "worst_seed_exact_ci_high": float(worst["pooled_cmr_exact_ci_high"]),
+            "worst_seed_upper_95": float(worst["pooled_cmr_upper_95"]),
+            "mean_window_cmr": float(grp["mean_window_cmr"].mean()),
+            "pct_tests_selected_mean": float(grp["pct_tests_selected_mean"].mean()),
+            "pct_duration_saved_mean": float(grp["pct_duration_saved_mean"].mean()),
+            "meets_conf_criteria": bool(worst["meets_conf_criteria"]),
+            "meets_test_criteria": bool(worst["meets_test_criteria"]),
+            "protocol": "rolling_expanding_pooled",
+        })
+
+    return pd.DataFrame(out_rows)
 
 
 def _get_git_commit_short() -> str:
@@ -1924,7 +2056,8 @@ if __name__ == "__main__":
 
     print("\n--- Results Preview (global_conformal) ---", flush=True)
     preview_cols = [
-        "project", "alpha", "cmr_mean", "cmr_exact_ci_high_mean", "cmr_upper_95_mean",
+        "project", "alpha", "cmr_mean", "worst_seed_M", "worst_seed_N",
+        "worst_seed_exact_ci_high", "worst_seed_upper_95",
         "pct_tests_selected_mean", "pct_duration_saved_mean", "apfdc_mean",
     ]
     available_cols = [c for c in preview_cols if c in table.columns]
@@ -1985,6 +2118,11 @@ if __name__ == "__main__":
             rolling_df.to_csv(run_dir / "results_rolling.csv", index=False)
             print(f"Rolling results saved -> {run_dir / 'results_rolling.csv'}", flush=True)
 
+            per_seed_df = aggregate_rolling_per_seed(rolling_df)
+            if len(per_seed_df) > 0:
+                per_seed_df["run_id"] = run_id
+                per_seed_df.to_csv(run_dir / "results_rolling_pooled_per_seed.csv", index=False)
+
             pooled_df = aggregate_rolling_results(rolling_df)
             if len(pooled_df) > 0:
                 pooled_df["run_id"] = run_id
@@ -1994,8 +2132,8 @@ if __name__ == "__main__":
                 print(
                     pooled_df[[
                         "project", "method", "alpha", "n_windows_ok",
-                        "pooled_n_def_test", "pooled_n_missed_test",
-                        "pooled_cmr", "pooled_cmr_exact_ci_high", "pooled_cmr_upper_95",
+                        "worst_seed_M", "worst_seed_N",
+                        "pooled_cmr_mean", "worst_seed_exact_ci_high", "worst_seed_upper_95",
                     ]].to_string(index=False),
                     flush=True,
                 )

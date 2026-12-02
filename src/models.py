@@ -117,13 +117,25 @@ def rolling_time_splits(
     """
     commit_indices = sorted(df["commit_idx"].unique())
     n = len(commit_indices)
-    needed = prob_calib_frac + conf_calib_frac + test_frac
+    if n_splits < 1:
+        raise ValueError(f"n_splits must be >= 1, got {n_splits}")
+    if min_train_frac + prob_calib_frac + conf_calib_frac >= 1.0 - 1e-9:
+        raise ValueError("min_train_frac + prob_calib_frac + conf_calib_frac must be < 1.0")
+
+    if n_splits > 1:
+        max_nonoverlap_test = (1.0 - min_train_frac - prob_calib_frac - conf_calib_frac) / n_splits
+        test_frac_eff = min(test_frac, max_nonoverlap_test)
+    else:
+        test_frac_eff = test_frac
+
+    needed = prob_calib_frac + conf_calib_frac + test_frac_eff
     if min_train_frac + needed > 1.0 + 1e-9:
         raise ValueError("Fractions exceed 1.0")
 
     splits = []
     available_train = 1.0 - needed
     step = (available_train - min_train_frac) / max(n_splits - 1, 1) if n_splits > 1 else 0.0
+    seen_test_commits = set()
 
     for i in range(n_splits):
         t_frac = min_train_frac + step * i
@@ -136,6 +148,11 @@ def rolling_time_splits(
         prob_c = set(commit_indices[i_train:i_prob])
         conf_c = set(commit_indices[i_prob:i_conf])
         test_c = set(commit_indices[i_conf:i_test])
+
+        assert not (seen_test_commits & test_c), (
+            f"Overlapping test commits in rolling window {i}: {seen_test_commits & test_c}"
+        )
+        seen_test_commits.update(test_c)
 
         splits.append((
             df[df["commit_idx"].isin(train_c)].copy(),

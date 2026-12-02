@@ -247,47 +247,30 @@ def compute_cmr_block_bootstrap_ci(
     return (p_hat, ci_low, ci_high)
 
 
-def _filtered_observed_df_and_mask(
-    df: pd.DataFrame,
-    selected_mask: np.ndarray,
-    duration_col: str = "actual_duration",
-) -> Tuple[pd.DataFrame, np.ndarray]:
-    """Filter out rows with NaN labels or NaN durations consistently with budget computation."""
-    df_valid, mask_valid = _drop_missing_labels(df, selected_mask)
-    if duration_col in df_valid.columns:
-        dur_valid = df_valid[duration_col].notna().values
-        if not dur_valid.all():
-            df_valid = df_valid.loc[dur_valid].copy()
-            mask_valid = mask_valid[dur_valid] if mask_valid is not None else None
-
-    if mask_valid is None:
-        mask_valid = np.zeros(len(df_valid), dtype=bool)
-    else:
-        mask_valid = np.asarray(mask_valid, dtype=bool)
-    return df_valid, mask_valid
-
-
 def compute_budget_saved(
     df: pd.DataFrame,
     selected_mask: np.ndarray,
     duration_col: str = "actual_duration",
 ) -> Dict[str, float]:
-    """Budget usage: fraction of tests selected and duration saved over the
-    observed space (excluding any missing/unobserved rows with NaN labels or NaN duration).
+    """Budget usage over ALL commit candidates/rows (including label=None and
+    unobserved durations). Also reports ``pct_selected_unknown_duration``.
     """
-    df_valid, mask_valid = _filtered_observed_df_and_mask(df, selected_mask, duration_col)
-
-    n_total = len(df_valid)
-    n_selected = int(mask_valid.sum())
+    mask_arr = np.asarray(selected_mask, dtype=bool)
+    n_total = len(df)
+    n_selected = int(mask_arr.sum())
     pct_tests_selected = n_selected / n_total if n_total > 0 else 0.0
 
-    if duration_col in df_valid.columns:
-        dur_vals = df_valid[duration_col].fillna(0).values
+    if duration_col in df.columns:
+        dur_series = df[duration_col]
+        unknown_dur = dur_series.isna().values
+        pct_sel_unk_dur = float((mask_arr & unknown_dur).sum() / n_selected) if n_selected > 0 else 0.0
+        dur_vals = dur_series.fillna(0.0).values
         total_dur = float(dur_vals.sum())
-        sel_dur = float(dur_vals[mask_valid].sum())
+        sel_dur = float(dur_vals[mask_arr].sum())
         pct_dur_sel = sel_dur / total_dur if total_dur > 0 else 0.0
         pct_dur_saved = 1.0 - pct_dur_sel
     else:
+        pct_sel_unk_dur = 0.0
         pct_dur_sel = pct_tests_selected
         pct_dur_saved = 1.0 - pct_tests_selected
 
@@ -295,6 +278,7 @@ def compute_budget_saved(
         "pct_tests_selected": pct_tests_selected,
         "pct_duration_selected": pct_dur_sel,
         "pct_duration_saved": pct_dur_saved,
+        "pct_selected_unknown_duration": pct_sel_unk_dur,
     }
 
 
@@ -305,11 +289,12 @@ def compute_ttff_stats(
     """Compute mean, median, and 90th percentile of Time-To-First-Failure (TTFF)
     over detected defective commits (simulated sequential execution in ``_rank`` order).
 
+    Uses all executed tests (including ``label = None`` / ``0``) for cumulative
+    duration up to the first confirmed failure (``label == 1``).
     Returns ``{"mean": ..., "median": ..., "p90": ...}``, with ``NaN`` if none detected.
     """
-    df_valid, _ = _drop_missing_labels(df)
     scores: list[float] = []
-    for _, grp in df_valid.groupby("commit_idx"):
+    for _, grp in df.groupby("commit_idx"):
         failures = grp[grp["label"] == 1]
         if len(failures) == 0:
             continue
@@ -352,21 +337,12 @@ def compute_apfdc(
 
     ``Conditional APFDc = 1 - sum_{i=1}^{m} (C_i - t_i / 2) / (m * T)``
 
-    where:
-      * ``C_i`` = cumulative actual duration up to and including the test
-        that detected fault *i*
-      * ``t_i`` = actual duration of that test
-      * ``m``   = number of distinct faults detected among selected tests
-      * ``T``   = total actual duration of all *selected* tests for this commit
-
-    Because ``T`` is computed over the selected subset (not the full suite),
-    this metric measures prioritization quality *conditional* on selection and
-    detection. It **must** always be interpreted jointly with CMR and budget.
-    Does **not** clip to [0, 1]. Returns ``NaN`` if no failures detected.
+    where ``T`` sums ``actual_duration`` over ALL executed selected tests
+    (including ``label = 0`` / ``None``) and faults *i* are confirmed
+    regressions (``label == 1``). Returns ``NaN`` if no failures detected.
     """
-    df_valid, _ = _drop_missing_labels(df)
     scores: list[float] = []
-    for cid, grp in df_valid.groupby("commit_idx"):
+    for cid, grp in df.groupby("commit_idx"):
         failures = grp[grp["label"] == 1]
         if len(failures) == 0:
             continue
@@ -377,14 +353,14 @@ def compute_apfdc(
             if duration_col in grp_sorted.columns
             else np.ones(len(grp_sorted))
         )
-        labels = grp_sorted["label"].values
+        is_fault = (grp_sorted["label"] == 1).values
 
         T = durations.sum()
         if T <= 0:
             continue
 
         cum_dur = np.cumsum(durations)
-        fault_indices = np.where(labels == 1)[0]
+        fault_indices = np.where(is_fault)[0]
         m = len(fault_indices)
         if m == 0:
             continue
@@ -833,14 +809,37 @@ def evaluate_selection(
         df_work, selected_mask, block_size=5, n_bootstrap=500, rng=np.random.default_rng(42)
     )
     budget = compute_budget_saved(df_work, selected_mask, duration_col)
-    df_obs_b, mask_obs_b = _filtered_observed_df_and_mask(df_work, selected_mask, duration_col)
-    if duration_col in df_obs_b.columns:
-        dur_vals_b = df_obs_b[duration_col].fillna(0.0).values
+    mask_arr = np.asarray(selected_mask, dtype=bool)
+    if duration_col in df_work.columns:
+        dur_vals_b = df_work[duration_col].fillna(0.0).values
         total_dur_obs = float(dur_vals_b.sum())
-        sel_dur_obs = float(dur_vals_b[mask_obs_b].sum())
+        sel_dur_obs = float(dur_vals_b[mask_arr].sum())
     else:
-        total_dur_obs = float(len(df_obs_b))
-        sel_dur_obs = float(mask_obs_b.sum())
+        total_dur_obs = float(len(df_work))
+        sel_dur_obs = float(mask_arr.sum())
+
+    # Indeterminate failing commits: NO confirmed label==1, but at least one actual
+    # fail/mixed outcome with label=None (excludes clean unobserved_candidate / current_skipped)
+    _indet_fail_statuses = {"unknown_parent", "parent_skipped", "parent_mixed", "ambiguous_current"}
+    if "label" in df_work.columns:
+        has_ls = "label_status" in df_work.columns
+        has_cs = "current_status" in df_work.columns
+        n_indet_commits = 0
+        for _, grp_c in df_work.groupby("commit_idx"):
+            if (grp_c["label"] == 1).any():
+                continue
+            none_rows = grp_c[grp_c["label"].isna()]
+            if len(none_rows) == 0:
+                continue
+            if has_ls and none_rows["label_status"].isin(_indet_fail_statuses).any():
+                n_indet_commits += 1
+            elif has_cs and none_rows["current_status"].isin({"fail", "mixed"}).any():
+                n_indet_commits += 1
+            elif (not has_ls) and (not has_cs):
+                # Fallback only for minimal synthetic DataFrames lacking status columns
+                n_indet_commits += 1
+    else:
+        n_indet_commits = 0
 
     ttff_stats = (
         compute_ttff_stats(df_selected, duration_col)
@@ -865,10 +864,11 @@ def evaluate_selection(
         "pct_tests_selected": budget["pct_tests_selected"],
         "pct_duration_selected": budget["pct_duration_selected"],
         "pct_duration_saved": budget["pct_duration_saved"],
+        "pct_selected_unknown_duration": budget["pct_selected_unknown_duration"],
         "total_test_duration": total_dur_obs,
         "selected_test_duration": sel_dur_obs,
-        "n_obs_pairs": int(len(df_obs_b)),
-        "n_selected_obs_pairs": int(mask_obs_b.sum()),
+        "n_obs_pairs": int(len(df_work)),
+        "n_selected_obs_pairs": int(mask_arr.sum()),
         "ttff": ttff_stats["mean"],
         "ttff_median": ttff_stats["median"],
         "ttff_p90": ttff_stats["p90"],
@@ -876,6 +876,7 @@ def evaluate_selection(
         "conditional_apfdc": cond_apfdc,
         "n_defective_commits": n_def_commits,
         "n_missed_defective_commits": n_missed_commits,
+        "n_indeterminate_commits": n_indet_commits,
         "miss_missing_from_inventory": miss_summary["miss_missing_from_inventory"],
         "miss_empty_prefix": miss_summary["miss_empty_prefix"],
         "miss_no_prior_history": miss_summary["miss_no_prior_history"],

@@ -201,7 +201,7 @@ def compute_tau_residual(
 
     defective_commits = (
         df.groupby("commit_idx")
-        .filter(lambda g: g["label"].sum() > 0)["commit_idx"]
+        .filter(lambda g: (g["label"] == 1).sum() > 0)["commit_idx"]
         .unique()
     )
 
@@ -216,10 +216,10 @@ def compute_tau_residual(
         ps = grp["_prob"].values
         labels = grp["label"].values
 
-        # Find j*: minimal prefix capturing at least one label==1
+        # Find j*: minimal prefix capturing at least one confirmed label==1
         j_star = None
         for j in range(1, len(ps) + 1):
-            if labels[:j].sum() > 0:
+            if (labels[:j] == 1).sum() > 0:
                 j_star = j
                 break
 

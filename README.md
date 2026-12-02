@@ -82,12 +82,15 @@
 | `confirmed_new_fail` | `1` | Тест стабільно падає зараз, на батьку підтверджено `pass` |
 | `no_new_fail` | `0` | Тест стабільно проходить зараз (нових регресій немає) |
 | `already_failing` | `0` | Тест падав і на батьку, і зараз — не нове падіння |
-| `ambiguous_current` | `None` | Змішані результати (`pass` і `fail`) на поточному SHA |
+| `ambiguous_current` | `None` | Змішані результати (`pass` і `fail`) на поточному SHA без підтвердженого `fail -> pass` |
+| `confirmed_flaky` | `0` | Підтверджений flaky (`fail -> pass` за `job_order`, `flaky=True`) |
+| `current_skipped` | `None` | Усі методи тестового класу пропущено (`all_skipped`: `count==0` або `skipped>=count` без `failures/errors`) |
+| `parent_skipped` | `None` | Поточне падіння за `all_skipped` на батьку |
 | `parent_mixed` | `None` | Поточний результат за неоднозначного (`mixed`) статусу батька |
-| `unknown_parent` | `None` | Поточне падіння за невідомого статусу батька |
+| `unknown_parent` | `None` | Поточне падіння за невідомого статусу батька (`pass` за невідомого батька отримує `0`) |
 | `unobserved_candidate` | `None` | Кандидат із дотестового інвентарю відсутній у логах CI для цього SHA |
 
-> **Правило виключення та обліку кандидатів:** усі записи з `label = None` виключаються з бінарного навчання та оцінювання (`filter_valid_pairs`). Натомість тести з фактичного CI ground truth, яких не було в дотестовому переліку `get_candidate_tests()` (`in_candidate_inventory == False`), **не використовуються** під час навчання моделі (`train_lgbm`) і ізотонічної калібрування (`calibrate_isotonic`), отримують примусовий прогноз `0.0` і не можуть бути обрані селектором (`selected_mask = False`), але **враховуються як невиявлені в повному ground truth при конформному калібруванні та обчисленні CMR** (тобто не зникають із оцінювання).
+> **Правило виключення та обліку кандидатів:** записи з `label = None` (включно з `unobserved_candidate`, `unknown_parent`, `parent_skipped`, `current_skipped`, `ambiguous_current`) виключаються **лише** з навчання LightGBM (`train_df`), калібрування ймовірностей (`prob_calib_df`), ML-метрик та знаменника CMR, але **залишаються** серед кандидатів у `ConfCalib` і `Test` для розрахунку $R(j)$, відбору, підрахунку бюджету та `pct_selected_unknown_duration`. Додатково на межах фаз `Train / ProbCalib / ConfCalib` застосовується часова відсічка `label_as_of_job`. Натомість тести з фактичного CI ground truth поза `get_candidate_tests()` (`in_candidate_inventory == False`) отримують примусовий прогноз `0.0` і не можуть бути обрані, але **враховуються в повному ground truth при конформному калібруванні та обчисленні CMR**.
 
 Для аналізу чутливості також підтримуються бінарні політики `--policy strict_all_fail` та `--policy any_fail`.
 
@@ -282,7 +285,8 @@ python src/run_experiment.py --rolling
 - `results_raw.csv` — один рядок на `(project, seed, alpha, method)` (`protocol="holdout_50_15_15_20"`)
 - `results_table.csv` — `mean ± std` агреговані по `(project, method, alpha)`, включно з `conditional_apfdc`, `ttff_median/p90`, `pr_auc_baseline_test`, `brier_*`, `bss_*`, `cmr_exact_ci_*`, `cmr_upper_95`, `cmr_ci_*`, `cmr_boot_ci_*`
 - `results_rolling.csv` — результати по ковзних вікнах (`--rolling`): логує виконані вікна (`status="ok"`) і пропущені (`status="skipped"`, `skip_reason`), включно з `n_missed_test` і `sufficient_for_nonzero_threshold`
-- `results_rolling_pooled.csv` — зважений по комітах підсумок по неперетинних rolling-вікнах (`pooled_cmr = sum(M_w) / sum(N_w)` + Clopper-Pearson і Wilson CI)
+- `results_rolling_pooled_per_seed.csv` — точні біноміальні ДИ Клоппера–Пирсона та $U_{95}$ на цілочисельних `M/N` окремо для кожного seed (з критеріями достатності `ConfCalib ≥ 19/9/4` і `Test ≥ 59/29/14` для α = 5%/10%/20%)
+- `results_rolling_pooled.csv` — зведений підсумок по seed (`pooled_cmr_mean ± std`, `worst_seed` із його цілими `M/N` та точним ДИ)
 - `calibration_summary.csv` — порівняння калібрування (Raw, Isotonic, Platt/Sigmoid, Baseline + BSS) строго на кандидатах
 - `savings_summary.csv` — економія по кожному проєкту окремо, макро-середнє та зважений за тривалістю CI підсумок
 - `miss_analysis.csv` — покомітний розбір причин кожного пропуску (`global_conformal`, `residual_risk`)

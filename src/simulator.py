@@ -102,6 +102,7 @@ class TestRun:
     duration: float
     job_order: int          # monotonic ordering proxy for time
     parent_sha: Optional[str] = None
+    all_skipped: bool = False
 
 
 class ParentStatus(Enum):
@@ -144,6 +145,7 @@ class TestResult:
     parent_sha: Optional[str] = None
     commit_sha: Optional[str] = None
     parent_source: str = "none"   # 'git_parent' | 'chronological_fallback' | 'none'
+    flaky: bool = False
 
     @property
     def ambiguous_outcome_same_sha(self) -> bool:
@@ -339,32 +341,45 @@ class CIHistorySimulator:
         if not main_csv.exists():
             raise FileNotFoundError(f"Test-run CSV not found: {main_csv}")
 
-        df = pd.read_csv(
-            main_csv,
-            usecols=["travisJobId", "testName", "duration", "failures", "errors"],
-            dtype={
-                "travisJobId": "int64",
-                "duration": "float64",
-                "failures": "int64",
-                "errors": "int64",
-            },
-        )
+        avail_cols = set(pd.read_csv(main_csv, nrows=0).columns)
+        usecols = ["travisJobId", "testName", "duration", "failures", "errors"]
+        dtype_map = {
+            "travisJobId": "int64",
+            "duration": "float64",
+            "failures": "int64",
+            "errors": "int64",
+        }
+        has_skip_cols = {"count", "skipped"}.issubset(avail_cols)
+        if has_skip_cols:
+            usecols.extend(["count", "skipped"])
+            dtype_map["count"] = "float64"
+            dtype_map["skipped"] = "float64"
+
+        df = pd.read_csv(main_csv, usecols=usecols, dtype=dtype_map)
         df["commit_sha"] = df["travisJobId"].map(self._job_to_sha)
         df = df.dropna(subset=["commit_sha"])
         df["failed_flag"] = (df["failures"] + df["errors"]) > 0
+        if has_skip_cols:
+            cnt = df["count"].fillna(0)
+            skp = df["skipped"].fillna(0)
+            df["all_skipped_flag"] = ((cnt == 0) | (skp >= cnt)) & (~df["failed_flag"])
+        else:
+            df["all_skipped_flag"] = False
 
         for row in df.itertuples(index=False):
             jid = int(row.travisJobId)
             failed = bool(row.failed_flag)
+            all_skipped = bool(row.all_skipped_flag)
             dur = float(row.duration) if not pd.isna(row.duration) else 0.0
             self._runs.append(TestRun(
                 job_id=jid,
                 commit_sha=str(row.commit_sha),
                 test_name=str(row.testName),
-                passed=not failed,
+                passed=(not failed) and (not all_skipped),
                 failed=failed,
                 duration=dur,
                 job_order=jid,
+                all_skipped=all_skipped,
             ))
 
         self._runs.sort(key=lambda r: r.job_order)
@@ -507,6 +522,9 @@ class CIHistorySimulator:
 
         p_pass = sum(1 for r in relevant if r.passed)
         p_fail = sum(1 for r in relevant if r.failed)
+        if p_pass == 0 and p_fail == 0:
+            # All runs on parent were skipped -> unknown parent status for features
+            return ParentStatus.UNKNOWN
         if p_fail == 0:
             return ParentStatus.PASS
         if p_pass == 0:
@@ -517,23 +535,13 @@ class CIHistorySimulator:
         self,
         commit_sha: str,
         policy: Optional[str] = None,
+        label_as_of_job: Optional[int] = None,
     ) -> GroundTruth:
         """Return labels and actual durations for commit_sha.
 
         Called ONLY after the selector has made its choice.
-
-        Rules:
-        - If policy == "confirmed_new_fail" (three-state):
-            * current == 'mixed'                    -> label=None ('ambiguous_current')
-            * parent  == 'mixed'                    -> label=None ('parent_mixed')
-            * current == 'fail' and parent == 'pass'-> label=1    ('confirmed_new_fail')
-            * current == 'pass'                     -> label=0    ('no_new_fail')
-            * current == 'fail' and parent == 'fail'-> label=0    ('already_failing')
-            * current == 'fail' and parent == 'unknown' -> label=None ('unknown_parent')
-        - If policy == "strict_all_fail" (binary sensitivity):
-            * label = 1 iff current == 'fail' else 0
-        - If policy == "any_fail" (binary sensitivity):
-            * label = 1 iff n_fail > 0 else 0
+        If ``label_as_of_job`` is provided, only attempts with
+        ``job_order < label_as_of_job`` are aggregated.
         """
         active_policy = policy or self.label_policy
 
@@ -541,6 +549,8 @@ class CIHistorySimulator:
             raise KeyError(f"Unknown commit: {commit_sha}")
 
         runs = self._runs_by_commit.get(commit_sha, [])
+        if label_as_of_job is not None:
+            runs = [r for r in runs if r.job_order < label_as_of_job]
         parent_sha = self._parent_sha.get(commit_sha)
         as_of_order = self._commit_min_job[commit_sha]
 
@@ -560,20 +570,33 @@ class CIHistorySimulator:
         for test_name, test_runs in by_test.items():
             n_pass = sum(1 for r in test_runs if r.passed)
             n_fail = sum(1 for r in test_runs if r.failed)
+            n_skipped = sum(1 for r in test_runs if r.all_skipped)
             n_attempts = len(test_runs)
             mean_dur = float(np.mean([r.duration for r in test_runs]))
 
-            # Current status
-            if n_fail == n_attempts:
+            # Current status (all_skipped is distinct from pass)
+            if n_skipped == n_attempts:
+                current_status = "skipped"
+            elif n_fail > 0 and n_pass == 0:
                 current_status = "fail"
-            elif n_pass == n_attempts:
+            elif n_pass > 0 and n_fail == 0:
                 current_status = "pass"
             else:
                 current_status = "mixed"
 
             mixed = current_status == "mixed"
+            is_flaky = False
+            if mixed:
+                ordered = sorted(test_runs, key=lambda r: r.job_order)
+                seen_fail = False
+                for r in ordered:
+                    if r.failed:
+                        seen_fail = True
+                    elif r.passed and seen_fail:
+                        is_flaky = True
+                        break
 
-            # Parent status strictly before as_of_order (detects mixed outcomes)
+            # Parent status strictly before as_of_order
             if parent_sha is None:
                 p_status_str = "unknown"
             else:
@@ -583,24 +606,33 @@ class CIHistorySimulator:
                 else:
                     p_pass = sum(1 for r in parent_runs_all if r.passed)
                     p_fail = sum(1 for r in parent_runs_all if r.failed)
-                    if p_fail == 0:
+                    p_skip = sum(1 for r in parent_runs_all if r.all_skipped)
+                    if p_skip == len(parent_runs_all):
+                        p_status_str = "skipped"
+                    elif p_fail == 0 and p_pass > 0:
                         p_status_str = "pass"
-                    elif p_pass == 0:
+                    elif p_pass == 0 and p_fail > 0:
                         p_status_str = "fail"
                     else:
                         p_status_str = "mixed"
 
             # Label status attribution (three-state aware)
-            if current_status == "mixed":
+            if current_status == "skipped":
+                label_status = "current_skipped"
+            elif is_flaky:
+                label_status = "confirmed_flaky"
+            elif current_status == "mixed":
                 label_status = "ambiguous_current"
-            elif p_status_str == "mixed":
-                label_status = "parent_mixed"
-            elif current_status == "fail" and p_status_str == "pass":
-                label_status = "confirmed_new_fail"
             elif current_status == "pass":
                 label_status = "no_new_fail"
-            elif current_status == "fail" and p_status_str == "fail":
+            elif p_status_str == "pass":
+                label_status = "confirmed_new_fail"
+            elif p_status_str == "fail":
                 label_status = "already_failing"
+            elif p_status_str == "skipped":
+                label_status = "parent_skipped"
+            elif p_status_str == "mixed":
+                label_status = "parent_mixed"
             else:
                 label_status = "unknown_parent"
 
@@ -609,15 +641,15 @@ class CIHistorySimulator:
             if active_policy == "confirmed_new_fail":
                 if label_status == "confirmed_new_fail":
                     label = 1
-                elif label_status in ("no_new_fail", "already_failing"):
+                elif label_status in ("no_new_fail", "already_failing", "confirmed_flaky"):
                     label = 0
                 else:
-                    # ambiguous_current, parent_mixed, unknown_parent -> None
+                    # current_skipped, ambiguous_current, parent_skipped, parent_mixed, unknown_parent -> None
                     label = None
             elif active_policy == "strict_all_fail":
-                label = 1 if current_status == "fail" else 0
+                label = 1 if current_status == "fail" else (None if current_status == "skipped" else 0)
             elif active_policy == "any_fail":
-                label = 1 if n_fail > 0 else 0
+                label = 1 if n_fail > 0 else (None if current_status == "skipped" else 0)
             else:
                 raise ValueError(f"Unknown policy: {active_policy}")
 
@@ -634,6 +666,7 @@ class CIHistorySimulator:
                 parent_sha=parent_sha,
                 commit_sha=commit_sha,
                 parent_source=p_source,
+                flaky=is_flaky,
             )
 
         return GroundTruth(commit_sha=commit_sha, test_results=results)

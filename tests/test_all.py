@@ -289,11 +289,13 @@ class TestSimulatorLeakagePrevention:
         assert pd.isna(ghost_rows["label"].iloc[0])
         assert ghost_rows["label_status"].iloc[0] == "unobserved_candidate"
 
-        df_clean, stats = filter_valid_pairs(
+        df_clean, _ = filter_valid_pairs(
             df_raw, include_fallback_parents=True, policy="confirmed_new_fail", verbose=False
         )
-        assert "unobserved_candidate" in stats
-        assert not ((df_clean["commit"] == "B") & (df_clean["testName"] == "GhostTest")).any()
+        ghost_clean = df_clean[(df_clean["commit"] == "B") & (df_clean["testName"] == "GhostTest")]
+        assert len(ghost_clean) == 1
+        assert pd.isna(ghost_clean["label"].iloc[0])
+        assert ghost_clean["label_status"].iloc[0] == "unobserved_candidate"
 
 
 # ===================================================================
@@ -458,8 +460,9 @@ class TestMetrics:
         })
         selected = np.array([True, True, True, True])
         assert compute_cmr(df, selected) == pytest.approx(0.0)
-        assert compute_ttff(df) == pytest.approx(2.0)
-        assert 0.0 <= compute_conditional_apfdc(df) <= 1.0
+        # Executed rank-1 test with label=None (10s) contributes to TTFF and APFDc T denominator
+        assert compute_ttff(df) == pytest.approx(12.0)
+        assert compute_conditional_apfdc(df) == pytest.approx(1.0 / 12.0)
 
 
 # ===================================================================
@@ -1066,22 +1069,20 @@ class TestExperimentFiltering:
             ],
         })
 
-        # Main experiment: git_parent only, drop all None/indeterminate labels
+        # Main experiment: git_parent only, drop fallback (c6), while preserving ALL
+        # observed and unobserved candidate rows (c3, c4, c5) for ConfCalib/Test selection & budget
         df_main, stats_main = filter_valid_pairs(
             df, include_fallback_parents=False, policy="confirmed_new_fail", verbose=False
         )
-        assert df_main["commit"].tolist() == ["c1", "c2"]
-        assert df_main["label"].tolist() == [1, 0]
+        assert df_main["commit"].tolist() == ["c1", "c2", "c3", "c4", "c5"]
+        assert df_main["label"].notna().sum() == 2
         assert "parent_source:chronological_fallback" in stats_main
-        assert "ambiguous_current" in stats_main
-        assert "parent_mixed" in stats_main
-        assert "unobserved_candidate" in stats_main
 
-        # Sensitivity mode: allow chronological_fallback, still drop None/indeterminate
+        # Sensitivity mode: allow chronological_fallback, preserve all candidate rows
         df_sens, _ = filter_valid_pairs(
             df, include_fallback_parents=True, policy="confirmed_new_fail", verbose=False
         )
-        assert df_sens["commit"].tolist() == ["c1", "c2", "c6"]
+        assert df_sens["commit"].tolist() == ["c1", "c2", "c3", "c4", "c5", "c6"]
 
     def test_min_defective_for_nonzero_threshold(self):
         from run_experiment import min_defective_for_nonzero_threshold
@@ -1301,8 +1302,12 @@ class TestAuditThirdRound:
             "brier_raw_test_mean",
             "brier_baseline_test_mean",
             "brier_score_test_mean",
-            "cmr_exact_ci_high_mean",
-            "cmr_upper_95_mean",
+            "worst_seed_exact_ci_high",
+            "worst_seed_upper_95",
+            "worst_seed_M",
+            "worst_seed_N",
+            "meets_conf_criteria",
+            "meets_test_criteria",
         ):
             assert col in table.columns
             assert table[col].notna().all()
@@ -1373,11 +1378,11 @@ class TestAuditFourthRoundP0:
         row = pooled.iloc[0]
         # Pooled CMR weights by commits: (0 + 1 + 2) / (20 + 20 + 5) = 3/45, NOT unweighted mean 0.15
         assert row["pooled_n_def_test"] == 45
-        assert row["pooled_n_missed_test"] == 3
-        assert row["pooled_cmr"] == pytest.approx(3.0 / 45.0)
+        assert row["pooled_n_missed_test_mean"] == pytest.approx(3.0)
+        assert row["pooled_cmr_mean"] == pytest.approx(3.0 / 45.0)
         assert row["mean_window_cmr"] == pytest.approx(0.15)
         assert row["n_windows_insufficient_threshold"] == 1
-        assert row["pooled_cmr_exact_ci_low"] < row["pooled_cmr"] < row["pooled_cmr_exact_ci_high"]
+        assert row["worst_seed_exact_ci_low"] < row["worst_seed_pooled_cmr"] < row["worst_seed_exact_ci_high"]
 
         mpath = write_run_manifest(
             run_dir=tmp_path,
@@ -1614,6 +1619,287 @@ class TestP1P2Extensions:
         # Duration-weighted: 1 - (90 + 100) / (900 + 100) = 0.81
         assert dw["pct_duration_saved"] == pytest.approx(0.81)
         assert dw["pct_tests_selected"] == pytest.approx(19.0 / 100.0)
+
+
+class TestTask3MethodologyFixes:
+    """Tests for skipped parent, label_as_of_job cutoff, label=None in budget/R(j),
+    4-window non-overlapping rolling splits, and integer-count per-seed exact CIs."""
+
+    def test_parent_all_skipped_not_confirmed_new_fail(self, tmp_path: Path):
+        import simulator
+        from simulator import CIHistorySimulator
+
+        simulator._GLOBAL_JOB_TO_SHA_CACHE = None
+        project = "skip_parent_proj"
+        proj_dir = tmp_path / project
+        proj_dir.mkdir(parents=True)
+        pd.DataFrame([
+            {"tr_job_id": 1, "git_commit_id": "A"},
+            {"tr_job_id": 2, "git_commit_id": "B"},
+        ]).to_csv(tmp_path / "tr_all_built_commits.csv", index=False)
+        pd.DataFrame([
+            {"sha": "A", "name": "App.java"},
+            {"sha": "B", "name": "App.java"},
+        ]).to_csv(proj_dir / f"{project}-patches.csv", index=False)
+        pd.DataFrame([
+            {"travisJobId": 1, "testName": "T1", "duration": 1.0, "count": 5, "failures": 0, "errors": 0, "skipped": 5},
+            {"travisJobId": 2, "testName": "T1", "duration": 1.0, "count": 5, "failures": 1, "errors": 0, "skipped": 0},
+        ]).to_csv(proj_dir / f"{project}.csv", index=False)
+
+        sim = CIHistorySimulator(tmp_path, project)
+        gt = sim.reveal_ground_truth("B", policy="confirmed_new_fail")
+        tr = gt.test_results["T1"]
+        assert tr.parent_status == "skipped"
+        assert tr.label_status == "parent_skipped"
+        assert tr.label is None
+
+    def test_late_rerun_after_cutoff_does_not_change_label(self, tmp_path: Path):
+        from simulator import CIHistorySimulator
+
+        project = "cutoff_proj"
+        _setup_rtp_project(
+            tmp_path,
+            project,
+            job_sha_rows=[(1, "A"), (2, "B"), (100, "B")],
+            patch_rows=[("A", "App.java"), ("B", "App.java")],
+            run_rows=[
+                (1, "T1", 1.0, 0, 0),    # A: pass
+                (2, "T1", 1.0, 1, 0),    # B: initial fail before cutoff=50
+                (100, "T1", 1.0, 0, 0),  # B: late rerun pass after cutoff=50
+            ],
+        )
+        sim = CIHistorySimulator(tmp_path, project)
+        gt_before = sim.reveal_ground_truth("B", policy="confirmed_new_fail", label_as_of_job=50)
+        assert gt_before.test_results["T1"].label == 1
+        assert gt_before.test_results["T1"].label_status == "confirmed_new_fail"
+
+        gt_after = sim.reveal_ground_truth("B", policy="confirmed_new_fail", label_as_of_job=None)
+        assert gt_after.test_results["T1"].flaky is True
+        assert gt_after.test_results["T1"].label == 0
+
+    def test_label_none_kept_in_budget_and_residual_risk_not_cmr(self):
+        from conformal import compute_tau_residual
+        from evaluate import evaluate_selection
+
+        df = pd.DataFrame([
+            # Commit 0: confirmed defective (label==1)
+            {"commit_idx": 0, "testName": "t0", "label": 1, "actual_duration": 10.0, "in_candidate_inventory": True, "_prob": 0.8},
+            # Commit 1: indeterminate only (label=None), selected in budget, NOT in CMR denominator
+            {"commit_idx": 1, "testName": "t1_none", "label": None, "actual_duration": np.nan, "in_candidate_inventory": True, "_prob": 0.9},
+        ])
+        tau = compute_tau_residual(df, df["_prob"].values, alpha=0.50)
+        assert np.isfinite(tau)
+
+        sel_mask = np.array([True, True], dtype=bool)
+        res = evaluate_selection(df, sel_mask, "global_conformal", alpha=0.10)
+        assert res["n_defective_commits"] == 1
+        assert res["n_indeterminate_commits"] == 1
+        assert res["pct_tests_selected"] == pytest.approx(1.0)
+        assert res["pct_selected_unknown_duration"] == pytest.approx(0.5)
+        assert res["cmr"] == pytest.approx(0.0)
+
+    def test_rolling_time_splits_4_windows_non_overlapping(self):
+        from models import rolling_time_splits
+
+        df = pd.DataFrame({
+            "commit_idx": list(range(100)),
+            "testName": ["T1"] * 100,
+            "label": [1 if i % 5 == 0 else 0 for i in range(100)],
+        })
+        splits = rolling_time_splits(df, n_splits=4)
+        assert len(splits) == 4
+        seen_test = set()
+        for _, _, _, test_df in splits:
+            cids = set(test_df["commit_idx"].unique())
+            assert len(cids) > 0
+            assert not (seen_test & cids)
+            seen_test.update(cids)
+
+    def test_exact_binomial_ci_per_seed_integer_counts(self):
+        from run_experiment import aggregate_rolling_per_seed, aggregate_rolling_results
+
+        rolling_df = pd.DataFrame([
+            {"project": "p1", "seed": 0, "window": 0, "method": "global_conformal", "alpha": 0.10, "status": "ok", "sufficient_for_nonzero_threshold": True, "n_def_conf": 12, "n_def_test": 15, "n_missed_test": 1, "cmr": 1/15, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6},
+            {"project": "p1", "seed": 0, "window": 1, "method": "global_conformal", "alpha": 0.10, "status": "ok", "sufficient_for_nonzero_threshold": True, "n_def_conf": 12, "n_def_test": 15, "n_missed_test": 1, "cmr": 1/15, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6},
+            {"project": "p1", "seed": 1, "window": 0, "method": "global_conformal", "alpha": 0.10, "status": "ok", "sufficient_for_nonzero_threshold": True, "n_def_conf": 12, "n_def_test": 15, "n_missed_test": 0, "cmr": 0.0, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6},
+            {"project": "p1", "seed": 1, "window": 1, "method": "global_conformal", "alpha": 0.10, "status": "ok", "sufficient_for_nonzero_threshold": True, "n_def_conf": 12, "n_def_test": 15, "n_missed_test": 0, "cmr": 0.0, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6},
+        ])
+        per_seed = aggregate_rolling_per_seed(rolling_df)
+        assert len(per_seed) == 2
+        assert per_seed.loc[per_seed["seed"] == 0, "pooled_n_missed_test"].iloc[0] == 2
+        assert per_seed.loc[per_seed["seed"] == 0, "pooled_n_def_test"].iloc[0] == 30
+        assert bool(per_seed.loc[per_seed["seed"] == 0, "meets_conf_criteria"].iloc[0]) is True
+        assert bool(per_seed.loc[per_seed["seed"] == 0, "meets_test_criteria"].iloc[0]) is True
+
+        summary = aggregate_rolling_results(rolling_df)
+        row = summary.iloc[0]
+        assert row["worst_seed"] == 0
+        assert row["worst_seed_M"] == 2
+        assert row["worst_seed_N"] == 30
+
+    def test_phase_label_cutoff_applied_in_run_one(self, tmp_path: Path):
+        from run_experiment import _apply_phase_label_cutoffs
+        from simulator import CIHistorySimulator
+
+        project = "phase_cutoff_proj"
+        _setup_rtp_project(
+            tmp_path,
+            project,
+            job_sha_rows=[(1, "A"), (2, "B"), (10, "C"), (20, "B")],
+            patch_rows=[("A", "App.java"), ("B", "App.java"), ("C", "App.java")],
+            run_rows=[
+                (1, "T1", 1.0, 0, 0),   # A: pass
+                (2, "T1", 1.0, 1, 0),   # B: fail before C (job 10)
+                (10, "T1", 1.0, 0, 0),  # C: next phase starts at job 10
+                (20, "T1", 1.0, 0, 0),  # B: late rerun pass after C started
+            ],
+        )
+        sim = CIHistorySimulator(tmp_path, project)
+        train_df = pd.DataFrame([{"commit": "B", "commit_idx": 1, "testName": "T1", "label": 0.0, "label_status": "confirmed_flaky", "actual_duration": 1.0}])
+        prob_df = pd.DataFrame([{"commit": "C", "commit_idx": 2, "testName": "T1", "label": 0.0, "label_status": "no_new_fail", "actual_duration": 1.0}])
+        conf_df = pd.DataFrame(columns=train_df.columns)
+        test_df = pd.DataFrame(columns=train_df.columns)
+
+        tr_out, _, _, _ = _apply_phase_label_cutoffs(sim, "confirmed_new_fail", train_df, prob_df, conf_df, test_df)
+        assert tr_out["label"].iloc[0] == 1.0
+        assert tr_out["label_status"].iloc[0] == "confirmed_new_fail"
+
+
+class TestReviewBugFixes:
+    """Tests for the 5 review bugs fixed before final 4-project run."""
+
+    def test_indeterminate_commits_excludes_unobserved_and_current_skipped(self):
+        from evaluate import evaluate_selection
+
+        df = pd.DataFrame([
+            # Commit 0: confirmed fail (label==1)
+            {"commit_idx": 0, "testName": "t0", "label": 1.0, "label_status": "confirmed_new_fail", "current_status": "fail", "actual_duration": 5.0, "_prob": 0.9},
+            # Commit 1: ONLY unobserved_candidate -> NOT indeterminate fail
+            {"commit_idx": 1, "testName": "t1", "label": None, "label_status": "unobserved_candidate", "current_status": "unobserved", "actual_duration": np.nan, "_prob": 0.5},
+            # Commit 2: ONLY current_skipped -> NOT indeterminate fail
+            {"commit_idx": 2, "testName": "t2", "label": None, "label_status": "current_skipped", "current_status": "skipped", "actual_duration": 1.0, "_prob": 0.5},
+            # Commit 3: unknown_parent failing test -> IS indeterminate fail (1)
+            {"commit_idx": 3, "testName": "t3", "label": None, "label_status": "unknown_parent", "current_status": "fail", "actual_duration": 10.0, "_prob": 0.8},
+        ])
+        res = evaluate_selection(df, np.ones(len(df), dtype=bool), "global_conformal", alpha=0.10)
+        assert res["n_defective_commits"] == 1
+        assert res["n_indeterminate_commits"] == 1
+
+    def test_ttff_and_apfdc_include_selected_none_label_durations(self):
+        from evaluate import compute_apfdc, compute_ttff_stats
+
+        # Selected rank 1 = 90s test with label=None; rank 2 = 2s confirmed failure (label=1)
+        df_sel = pd.DataFrame([
+            {"commit_idx": 0, "testName": "t_none", "label": None, "actual_duration": 90.0, "_rank": 1},
+            {"commit_idx": 0, "testName": "t_fail", "label": 1.0, "actual_duration": 2.0, "_rank": 2},
+        ])
+        ttff = compute_ttff_stats(df_sel)
+        assert ttff["mean"] == pytest.approx(92.0)
+        assert ttff["median"] == pytest.approx(92.0)
+        apfdc = compute_apfdc(df_sel)
+        # C_1 = 92, t_1 = 2, T = 92 -> 1 - (92 - 1) / (1 * 92) = 1 / 92
+        assert apfdc == pytest.approx(1.0 / 92.0)
+
+    def test_get_parent_test_status_all_skipped_returns_unknown(self, tmp_path: Path):
+        import simulator
+        from simulator import CIHistorySimulator, ParentStatus
+
+        simulator._GLOBAL_JOB_TO_SHA_CACHE = None
+        project = "skip_feature_proj"
+        proj_dir = tmp_path / project
+        proj_dir.mkdir(parents=True)
+        pd.DataFrame([
+            {"tr_job_id": 1, "git_commit_id": "A"},
+            {"tr_job_id": 2, "git_commit_id": "B"},
+        ]).to_csv(tmp_path / "tr_all_built_commits.csv", index=False)
+        pd.DataFrame([
+            {"sha": "A", "name": "App.java"},
+            {"sha": "B", "name": "App.java"},
+        ]).to_csv(proj_dir / f"{project}-patches.csv", index=False)
+        pd.DataFrame([
+            {"travisJobId": 1, "testName": "T1", "duration": 1.0, "count": 5, "failures": 0, "errors": 0, "skipped": 5},
+            {"travisJobId": 2, "testName": "T1", "duration": 1.0, "count": 5, "failures": 0, "errors": 0, "skipped": 0},
+        ]).to_csv(proj_dir / f"{project}.csv", index=False)
+
+        sim = CIHistorySimulator(tmp_path, project)
+        p_status = sim.get_parent_test_status("A", "T1", sim.get_commit_min_job("B"))
+        assert p_status == ParentStatus.UNKNOWN
+
+    def test_aggregate_results_worst_seed_no_ci_averaging_and_low_def_test(self, tmp_path: Path):
+        from evaluate import compute_exact_binomial_ci_counts
+        from features import FEATURE_COLS
+        from run_experiment import aggregate_results, run_one
+        from simulator import CIHistorySimulator
+
+        # 1. Verify aggregate_results uses worst_seed integer M/N instead of averaging CIs
+        _, lo0, hi0, up0 = compute_exact_binomial_ci_counts(2, 20)
+        _, lo1, hi1, up1 = compute_exact_binomial_ci_counts(0, 20)
+        rows = [
+            {
+                "project": "p1", "method": "global_conformal", "alpha": 0.10, "seed": 0,
+                "cmr": 0.10, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6,
+                "pct_duration_selected": 0.4, "ttff": 1.0, "apfdc": 0.8, "pr_auc_test": 0.5,
+                "n_defective_commits": 20, "n_missed_defective_commits": 2,
+                "n_def_conf_calib": 10, "n_def_test": 20,
+                "cmr_exact_ci_low": lo0, "cmr_exact_ci_high": hi0, "cmr_upper_95": up0,
+                "meets_conf_criteria": True, "meets_test_criteria": False,
+            },
+            {
+                "project": "p1", "method": "global_conformal", "alpha": 0.10, "seed": 1,
+                "cmr": 0.0, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6,
+                "pct_duration_selected": 0.4, "ttff": 1.0, "apfdc": 0.8, "pr_auc_test": 0.5,
+                "n_defective_commits": 20, "n_missed_defective_commits": 0,
+                "n_def_conf_calib": 10, "n_def_test": 20,
+                "cmr_exact_ci_low": lo1, "cmr_exact_ci_high": hi1, "cmr_upper_95": up1,
+                "meets_conf_criteria": True, "meets_test_criteria": False,
+            },
+        ]
+        table = aggregate_results(rows)
+        assert "cmr_exact_ci_high_mean" not in table.columns
+        assert table["worst_seed"].iloc[0] == 0
+        assert table["worst_seed_M"].iloc[0] == 2
+        assert table["worst_seed_N"].iloc[0] == 20
+        assert table["worst_seed_exact_ci_high"].iloc[0] == pytest.approx(hi0)
+        assert table["worst_seed_upper_95"].iloc[0] == pytest.approx(up0)
+        assert bool(table["meets_conf_criteria"].iloc[0]) is True
+        assert bool(table["meets_test_criteria"].iloc[0]) is False
+
+        # 2. Verify run_one() runs cleanly when n_def_test == 4 < 5 (doesn't raise)
+        project = "low_test_def_proj"
+        _setup_rtp_project(
+            tmp_path,
+            project,
+            job_sha_rows=[(1, "S0")],
+            patch_rows=[("S0", "App.java")],
+            run_rows=[(1, "t0", 1.0, 0, 0)],
+        )
+        sim = CIHistorySimulator(tmp_path, project)
+        rng = np.random.default_rng(11)
+        recs = []
+        # 50 commits: 25 train (5 fail), 8 prob (2 fail), 7 conf (4 fail), 10 test (only 4 fail -> n_def_test=4)
+        for cid in range(50):
+            if cid < 25:
+                is_fail = cid < 5
+            elif cid < 33:
+                is_fail = cid < 27
+            elif cid < 40:
+                is_fail = cid < 37
+            else:
+                is_fail = cid < 44
+            for ti in range(2):
+                lbl = 1 if (ti == 0 and is_fail) else 0
+                rec = {
+                    "commit": f"c_{cid}", "commit_idx": cid, "testName": f"t_{ti}",
+                    "label": lbl, "actual_duration": 2.0, "in_candidate_inventory": True,
+                }
+                for col in FEATURE_COLS:
+                    rec[col] = float(rng.normal(loc=2.0 if lbl == 1 else 0.0, scale=0.5))
+                recs.append(rec)
+        df_low = pd.DataFrame(recs)
+        res_low = run_one(sim, df_low, seed=0)
+        assert len(res_low) > 0
+        assert res_low[0]["n_def_test"] == 4
+        assert res_low[0]["meets_test_criteria"] is False
 
 
 if __name__ == "__main__":
