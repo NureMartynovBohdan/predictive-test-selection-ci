@@ -136,13 +136,16 @@ def rolling_time_splits(
     available_train = 1.0 - needed
     step = (available_train - min_train_frac) / max(n_splits - 1, 1) if n_splits > 1 else 0.0
     seen_test_commits = set()
+    prev_i_test = 0
 
     for i in range(n_splits):
         t_frac = min_train_frac + step * i
-        i_train = int(n * t_frac)
-        i_prob = int(n * (t_frac + prob_calib_frac))
-        i_conf = int(n * (t_frac + prob_calib_frac + conf_calib_frac))
-        i_test = n if i == n_splits - 1 else int(n * (t_frac + needed))
+        # Round fractional endpoints to avoid IEEE-754 1e-16 drift across boundaries.
+        i_train = int(np.floor(round(n * t_frac, 9)))
+        i_prob = max(i_train, int(np.floor(round(n * (t_frac + prob_calib_frac), 9))))
+        i_conf = max(i_prob, prev_i_test, int(np.floor(round(n * (t_frac + prob_calib_frac + conf_calib_frac), 9))))
+        i_test = n if i == n_splits - 1 else max(i_conf, int(np.floor(round(n * (t_frac + needed), 9))))
+        prev_i_test = i_test
 
         train_c = set(commit_indices[:i_train])
         prob_c = set(commit_indices[i_train:i_prob])

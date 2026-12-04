@@ -251,26 +251,62 @@ def compute_budget_saved(
     df: pd.DataFrame,
     selected_mask: np.ndarray,
     duration_col: str = "actual_duration",
-) -> Dict[str, float]:
+) -> Dict[str, Any]:
     """Budget usage over ALL commit candidates/rows (including label=None and
-    unobserved durations). Also reports ``pct_selected_unknown_duration``.
+    unobserved durations). Never substitutes unknown (NaN) costs with 0.0,
+    and tracks retry attempts separately when ``attempt_count`` is available.
     """
     mask_arr = np.asarray(selected_mask, dtype=bool)
     n_total = len(df)
     n_selected = int(mask_arr.sum())
     pct_tests_selected = n_selected / n_total if n_total > 0 else 0.0
 
+    # Retry attempt accounting (if attempt_count is present)
+    if "attempt_count" in df.columns:
+        att_vals = df["attempt_count"].fillna(0).astype(int)
+        total_attempts = int(att_vals.sum())
+        selected_attempts = int(att_vals[mask_arr].sum())
+        extra_retry_attempts = int((att_vals[mask_arr] - 1).clip(lower=0).sum())
+        pct_attempts_selected = float(selected_attempts / total_attempts) if total_attempts > 0 else 0.0
+    else:
+        total_attempts = n_total
+        selected_attempts = n_selected
+        extra_retry_attempts = 0
+        pct_attempts_selected = pct_tests_selected
+
     if duration_col in df.columns:
         dur_series = df[duration_col]
-        unknown_dur = dur_series.isna().values
-        pct_sel_unk_dur = float((mask_arr & unknown_dur).sum() / n_selected) if n_selected > 0 else 0.0
-        dur_vals = dur_series.fillna(0.0).values
-        total_dur = float(dur_vals.sum())
-        sel_dur = float(dur_vals[mask_arr].sum())
-        pct_dur_sel = sel_dur / total_dur if total_dur > 0 else 0.0
-        pct_dur_saved = 1.0 - pct_dur_sel
+        known = dur_series.notna().values
+        n_sel_unk = int((mask_arr & (~known)).sum())
+        pct_sel_unk_dur = float(n_sel_unk / n_selected) if n_selected > 0 else 0.0
+        if "duration_total_status" in df.columns:
+            part_mask = (df["duration_total_status"] == "partial_unknown").values
+            n_sel_part_unk = int((mask_arr & part_mask).sum())
+            n_tot_part_unk = int(part_mask.sum())
+        else:
+            n_sel_part_unk = 0
+            n_tot_part_unk = 0
+        if known.any():
+            total_dur = float(dur_series[known].astype(float).sum())
+            sel_dur = float(dur_series[known & mask_arr].astype(float).sum())
+            if total_dur > 0:
+                pct_dur_sel = sel_dur / total_dur
+                pct_dur_saved = 1.0 - pct_dur_sel
+            else:
+                pct_dur_sel = 0.0
+                pct_dur_saved = 1.0
+        else:
+            total_dur = float("nan")
+            sel_dur = float("nan")
+            pct_dur_sel = float("nan")
+            pct_dur_saved = float("nan")
     else:
+        n_sel_unk = 0
         pct_sel_unk_dur = 0.0
+        n_sel_part_unk = 0
+        n_tot_part_unk = 0
+        total_dur = float(n_total)
+        sel_dur = float(n_selected)
         pct_dur_sel = pct_tests_selected
         pct_dur_saved = 1.0 - pct_tests_selected
 
@@ -278,7 +314,16 @@ def compute_budget_saved(
         "pct_tests_selected": pct_tests_selected,
         "pct_duration_selected": pct_dur_sel,
         "pct_duration_saved": pct_dur_saved,
+        "n_selected_unknown_duration": n_sel_unk,
         "pct_selected_unknown_duration": pct_sel_unk_dur,
+        "n_selected_partial_unknown_duration": n_sel_part_unk,
+        "n_total_partial_unknown_duration": n_tot_part_unk,
+        "total_known_duration": total_dur,
+        "selected_known_duration": sel_dur,
+        "total_attempts": total_attempts,
+        "selected_attempts": selected_attempts,
+        "extra_retry_attempts_selected": extra_retry_attempts,
+        "pct_attempts_selected": pct_attempts_selected,
     }
 
 
@@ -290,8 +335,8 @@ def compute_ttff_stats(
     over detected defective commits (simulated sequential execution in ``_rank`` order).
 
     Uses all executed tests (including ``label = None`` / ``0``) for cumulative
-    duration up to the first confirmed failure (``label == 1``).
-    Returns ``{"mean": ..., "median": ..., "p90": ...}``, with ``NaN`` if none detected.
+    duration up to the first confirmed failure (``label == 1``), without
+    substituting unknown (NaN) durations with 0.0.
     """
     scores: list[float] = []
     for _, grp in df.groupby("commit_idx"):
@@ -300,12 +345,14 @@ def compute_ttff_stats(
             continue
         first_fail_rank = failures["_rank"].min()
         tests_up_to = grp[grp["_rank"] <= first_fail_rank]
-        ttff_c = (
-            tests_up_to[duration_col].fillna(0.0).sum()
-            if duration_col in tests_up_to.columns
-            else float(first_fail_rank)
-        )
-        scores.append(float(ttff_c))
+        if duration_col in tests_up_to.columns:
+            known_durs = tests_up_to[duration_col].dropna().astype(float)
+            if len(known_durs) == 0:
+                continue
+            ttff_c = float(known_durs.sum())
+        else:
+            ttff_c = float(first_fail_rank)
+        scores.append(ttff_c)
 
     if not scores:
         return {"mean": float("nan"), "median": float("nan"), "p90": float("nan")}
@@ -337,9 +384,9 @@ def compute_apfdc(
 
     ``Conditional APFDc = 1 - sum_{i=1}^{m} (C_i - t_i / 2) / (m * T)``
 
-    where ``T`` sums ``actual_duration`` over ALL executed selected tests
-    (including ``label = 0`` / ``None``) and faults *i* are confirmed
-    regressions (``label == 1``). Returns ``NaN`` if no failures detected.
+    where ``T`` sums finite durations over ALL executed selected tests
+    (including ``label = 0`` / ``None`` without substituting NaN with 0.0)
+    and faults *i* are confirmed regressions (``label == 1``).
     """
     scores: list[float] = []
     for cid, grp in df.groupby("commit_idx"):
@@ -348,12 +395,15 @@ def compute_apfdc(
             continue
 
         grp_sorted = grp.sort_values("_rank")
-        durations = (
-            grp_sorted[duration_col].fillna(0.0).values
-            if duration_col in grp_sorted.columns
-            else np.ones(len(grp_sorted))
-        )
-        is_fault = (grp_sorted["label"] == 1).values
+        if duration_col in grp_sorted.columns:
+            grp_exec = grp_sorted[grp_sorted[duration_col].notna()]
+            if len(grp_exec) == 0:
+                continue
+            durations = grp_exec[duration_col].astype(float).values
+            is_fault = (grp_exec["label"] == 1).values
+        else:
+            durations = np.ones(len(grp_sorted))
+            is_fault = (grp_sorted["label"] == 1).values
 
         T = durations.sum()
         if T <= 0:
@@ -677,7 +727,7 @@ def evaluate_selection(
     selected_mask: np.ndarray,
     method_name: str,
     alpha: float,
-    duration_col: str = "actual_duration",
+    duration_col: Optional[str] = None,
     prob_col: str = "_prob",
     order_by: str = "prob",
     est_duration_col: str = "duration_median_20",
@@ -696,6 +746,9 @@ def evaluate_selection(
         "random" for random execution order per commit,
         "recently_failed" for execution order sorted by recency of failure (last_fail_dist).
     """
+    eff_dur_col = duration_col if duration_col is not None else (
+        "actual_duration_total" if "actual_duration_total" in df.columns else "actual_duration"
+    )
     df_work = df.copy()
     df_work["_sel"] = selected_mask
     if prob_col not in df_work.columns:
@@ -808,19 +861,21 @@ def evaluate_selection(
     _, cmr_boot_low, cmr_boot_high = compute_cmr_block_bootstrap_ci(
         df_work, selected_mask, block_size=5, n_bootstrap=500, rng=np.random.default_rng(42)
     )
-    budget = compute_budget_saved(df_work, selected_mask, duration_col)
+    budget = compute_budget_saved(df_work, selected_mask, eff_dur_col)
     mask_arr = np.asarray(selected_mask, dtype=bool)
-    if duration_col in df_work.columns:
-        dur_vals_b = df_work[duration_col].fillna(0.0).values
-        total_dur_obs = float(dur_vals_b.sum())
-        sel_dur_obs = float(dur_vals_b[mask_arr].sum())
-    else:
-        total_dur_obs = float(len(df_work))
-        sel_dur_obs = float(mask_arr.sum())
+    total_dur_obs = budget["total_known_duration"]
+    sel_dur_obs = budget["selected_known_duration"]
 
     # Indeterminate failing commits: NO confirmed label==1, but at least one actual
     # fail/mixed outcome with label=None (excludes clean unobserved_candidate / current_skipped)
-    _indet_fail_statuses = {"unknown_parent", "parent_skipped", "parent_mixed", "ambiguous_current"}
+    _indet_fail_statuses = {
+        "unknown_parent",
+        "parent_skipped",
+        "parent_mixed",
+        "ambiguous_current",
+        "ambiguous_current_unknown_env",
+        "ambiguous_current_diff_env",
+    }
     if "label" in df_work.columns:
         has_ls = "label_status" in df_work.columns
         has_cs = "current_status" in df_work.columns
@@ -842,11 +897,11 @@ def evaluate_selection(
         n_indet_commits = 0
 
     ttff_stats = (
-        compute_ttff_stats(df_selected, duration_col)
+        compute_ttff_stats(df_selected, eff_dur_col)
         if len(df_selected) > 0
         else {"mean": float("nan"), "median": float("nan"), "p90": float("nan")}
     )
-    cond_apfdc = compute_conditional_apfdc(df_selected, duration_col) if len(df_selected) > 0 else float("nan")
+    cond_apfdc = compute_conditional_apfdc(df_selected, eff_dur_col) if len(df_selected) > 0 else float("nan")
 
     miss_summary, _ = analyze_miss_causes(df_work, selected_mask, probs_test=df_work["_prob"].values)
 
@@ -854,6 +909,11 @@ def evaluate_selection(
         "method": method_name,
         "alpha": alpha,
         "cmr": cmr,
+        "cmr_clopper_pearson_one_sided_upper_95": cmr_upper_95,
+        "cmr_clopper_pearson_two_sided_low": cmr_exact_low,
+        "cmr_clopper_pearson_two_sided_high": cmr_exact_high,
+        "cmr_wilson_two_sided_low": cmr_ci_low,
+        "cmr_wilson_two_sided_high": cmr_ci_high,
         "cmr_ci_low": cmr_ci_low,
         "cmr_ci_high": cmr_ci_high,
         "cmr_exact_ci_low": cmr_exact_low,
@@ -864,7 +924,14 @@ def evaluate_selection(
         "pct_tests_selected": budget["pct_tests_selected"],
         "pct_duration_selected": budget["pct_duration_selected"],
         "pct_duration_saved": budget["pct_duration_saved"],
+        "n_selected_unknown_duration": budget["n_selected_unknown_duration"],
         "pct_selected_unknown_duration": budget["pct_selected_unknown_duration"],
+        "n_selected_partial_unknown_duration": budget["n_selected_partial_unknown_duration"],
+        "n_total_partial_unknown_duration": budget["n_total_partial_unknown_duration"],
+        "total_attempts": budget["total_attempts"],
+        "selected_attempts": budget["selected_attempts"],
+        "extra_retry_attempts_selected": budget["extra_retry_attempts_selected"],
+        "pct_attempts_selected": budget["pct_attempts_selected"],
         "total_test_duration": total_dur_obs,
         "selected_test_duration": sel_dur_obs,
         "n_obs_pairs": int(len(df_work)),
@@ -893,7 +960,7 @@ def compare_all_methods(
     tau_residual: float,
     alpha: float,
     rng: Optional[np.random.Generator] = None,
-    duration_col: str = "actual_duration",
+    duration_col: Optional[str] = None,
     df_val: Optional[pd.DataFrame] = None,
     probs_val: Optional[np.ndarray] = None,
     top_k_budgets: Optional[List[float]] = None,
@@ -903,6 +970,11 @@ def compare_all_methods(
         select_tests_global,
         select_tests_residual_all_commits,
     )
+
+    eff_dur_col = duration_col if duration_col is not None else (
+        "actual_duration_total" if "actual_duration_total" in df_test.columns else "actual_duration"
+    )
+    duration_col = eff_dur_col
 
     results: list[Dict[str, Any]] = []
     cand_mask = _candidate_mask(df_test)

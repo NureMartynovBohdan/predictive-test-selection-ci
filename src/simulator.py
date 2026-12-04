@@ -103,6 +103,7 @@ class TestRun:
     job_order: int          # monotonic ordering proxy for time
     parent_sha: Optional[str] = None
     all_skipped: bool = False
+    environment_id: Optional[str] = None
 
 
 class ParentStatus(Enum):
@@ -146,6 +147,14 @@ class TestResult:
     commit_sha: Optional[str] = None
     parent_source: str = "none"   # 'git_parent' | 'chronological_fallback' | 'none'
     flaky: bool = False
+    actual_duration_total: float = 0.0
+    attempt_count: int = 1
+    environment_consistent: Optional[bool] = None
+    flaky_reason: str = ""
+    duration_total_known: bool = True
+    duration_total_status: str = "complete"
+    n_unknown_duration_attempts: int = 0
+    partial_duration_sum: float = 0.0
 
     @property
     def ambiguous_outcome_same_sha(self) -> bool:
@@ -355,6 +364,13 @@ class CIHistorySimulator:
             dtype_map["count"] = "float64"
             dtype_map["skipped"] = "float64"
 
+        env_col: Optional[str] = None
+        for cand_env in ("environment_id", "environment", "env", "jdk", "os"):
+            if cand_env in avail_cols:
+                env_col = cand_env
+                usecols.append(cand_env)
+                break
+
         df = pd.read_csv(main_csv, usecols=usecols, dtype=dtype_map)
         df["commit_sha"] = df["travisJobId"].map(self._job_to_sha)
         df = df.dropna(subset=["commit_sha"])
@@ -370,7 +386,19 @@ class CIHistorySimulator:
             jid = int(row.travisJobId)
             failed = bool(row.failed_flag)
             all_skipped = bool(row.all_skipped_flag)
-            dur = float(row.duration) if not pd.isna(row.duration) else 0.0
+            raw_dur = getattr(row, "duration", np.nan)
+            if pd.isna(raw_dur):
+                dur = float("nan")
+            else:
+                dur_f = float(raw_dur)
+                dur = dur_f if (np.isfinite(dur_f) and dur_f >= 0.0) else float("nan")
+            env_val: Optional[str] = None
+            if env_col is not None:
+                raw_env = getattr(row, env_col, None)
+                if raw_env is not None and not pd.isna(raw_env):
+                    s_env = str(raw_env).strip()
+                    if s_env and s_env.lower() not in {"nan", "none"}:
+                        env_val = s_env
             self._runs.append(TestRun(
                 job_id=jid,
                 commit_sha=str(row.commit_sha),
@@ -380,6 +408,7 @@ class CIHistorySimulator:
                 duration=dur,
                 job_order=jid,
                 all_skipped=all_skipped,
+                environment_id=env_val,
             ))
 
         self._runs.sort(key=lambda r: r.job_order)
@@ -572,7 +601,32 @@ class CIHistorySimulator:
             n_fail = sum(1 for r in test_runs if r.failed)
             n_skipped = sum(1 for r in test_runs if r.all_skipped)
             n_attempts = len(test_runs)
-            mean_dur = float(np.mean([r.duration for r in test_runs]))
+
+            known_durs = [
+                float(r.duration) for r in test_runs
+                if r.duration is not None and np.isfinite(r.duration) and r.duration >= 0.0
+            ]
+            n_known_durs = len(known_durs)
+            n_unknown_durs = n_attempts - n_known_durs
+            # Typical single-attempt duration (NaN if unknown; never substituted with 0.0)
+            mean_dur = float(np.mean(known_durs)) if known_durs else float("nan")
+            # Total time actually spent across ALL attempts on this SHA:
+            # only emit a finite total when EVERY attempt's duration is known.
+            if n_attempts > 0 and n_known_durs == n_attempts:
+                total_dur = float(np.sum(known_durs))
+                dur_total_known = True
+                dur_total_status = "complete"
+                partial_dur_sum = total_dur
+            elif n_known_durs > 0:
+                total_dur = float("nan")
+                dur_total_known = False
+                dur_total_status = "partial_unknown"
+                partial_dur_sum = float(np.sum(known_durs))
+            else:
+                total_dur = float("nan")
+                dur_total_known = False
+                dur_total_status = "all_unknown"
+                partial_dur_sum = float("nan")
 
             # Current status (all_skipped is distinct from pass)
             if n_skipped == n_attempts:
@@ -586,15 +640,36 @@ class CIHistorySimulator:
 
             mixed = current_status == "mixed"
             is_flaky = False
+            env_consistent: Optional[bool] = None
+            flaky_reason = ""
             if mixed:
-                ordered = sorted(test_runs, key=lambda r: r.job_order)
+                active_runs = sorted(
+                    [r for r in test_runs if not r.all_skipped],
+                    key=lambda r: r.job_order,
+                )
                 seen_fail = False
-                for r in ordered:
+                fail_to_pass = False
+                for r in active_runs:
                     if r.failed:
                         seen_fail = True
                     elif r.passed and seen_fail:
-                        is_flaky = True
+                        fail_to_pass = True
                         break
+
+                if not fail_to_pass:
+                    flaky_reason = "pass_to_fail_or_non_flaky"
+                else:
+                    envs = [r.environment_id for r in active_runs]
+                    if any(e is None or e == "" for e in envs):
+                        env_consistent = None
+                        flaky_reason = "unknown_environment"
+                    elif len(set(envs)) > 1:
+                        env_consistent = False
+                        flaky_reason = "different_environments"
+                    else:
+                        env_consistent = True
+                        is_flaky = True
+                        flaky_reason = "confirmed_same_environment"
 
             # Parent status strictly before as_of_order
             if parent_sha is None:
@@ -622,7 +697,12 @@ class CIHistorySimulator:
             elif is_flaky:
                 label_status = "confirmed_flaky"
             elif current_status == "mixed":
-                label_status = "ambiguous_current"
+                if flaky_reason == "unknown_environment":
+                    label_status = "ambiguous_current_unknown_env"
+                elif flaky_reason == "different_environments":
+                    label_status = "ambiguous_current_diff_env"
+                else:
+                    label_status = "ambiguous_current"
             elif current_status == "pass":
                 label_status = "no_new_fail"
             elif p_status_str == "pass":
@@ -644,7 +724,7 @@ class CIHistorySimulator:
                 elif label_status in ("no_new_fail", "already_failing", "confirmed_flaky"):
                     label = 0
                 else:
-                    # current_skipped, ambiguous_current, parent_skipped, parent_mixed, unknown_parent -> None
+                    # skipped / ambiguous_* / parent_skipped / parent_mixed / unknown_parent -> None
                     label = None
             elif active_policy == "strict_all_fail":
                 label = 1 if current_status == "fail" else (None if current_status == "skipped" else 0)
@@ -667,6 +747,14 @@ class CIHistorySimulator:
                 commit_sha=commit_sha,
                 parent_source=p_source,
                 flaky=is_flaky,
+                actual_duration_total=total_dur,
+                attempt_count=n_attempts,
+                environment_consistent=env_consistent,
+                flaky_reason=flaky_reason,
+                duration_total_known=dur_total_known,
+                duration_total_status=dur_total_status,
+                n_unknown_duration_attempts=n_unknown_durs,
+                partial_duration_sum=partial_dur_sum,
             )
 
         return GroundTruth(commit_sha=commit_sha, test_results=results)

@@ -1674,8 +1674,10 @@ class TestTask3MethodologyFixes:
         assert gt_before.test_results["T1"].label_status == "confirmed_new_fail"
 
         gt_after = sim.reveal_ground_truth("B", policy="confirmed_new_fail", label_as_of_job=None)
-        assert gt_after.test_results["T1"].flaky is True
-        assert gt_after.test_results["T1"].label == 0
+        # Without environment metadata, fail->pass across jobs is ambiguous, NOT confirmed_flaky
+        assert gt_after.test_results["T1"].flaky is False
+        assert gt_after.test_results["T1"].label is None
+        assert gt_after.test_results["T1"].label_status == "ambiguous_current_unknown_env"
 
     def test_label_none_kept_in_budget_and_residual_risk_not_cmr(self):
         from conformal import compute_tau_residual
@@ -1729,13 +1731,18 @@ class TestTask3MethodologyFixes:
         assert per_seed.loc[per_seed["seed"] == 0, "pooled_n_missed_test"].iloc[0] == 2
         assert per_seed.loc[per_seed["seed"] == 0, "pooled_n_def_test"].iloc[0] == 30
         assert bool(per_seed.loc[per_seed["seed"] == 0, "meets_conf_criteria"].iloc[0]) is True
-        assert bool(per_seed.loc[per_seed["seed"] == 0, "meets_test_criteria"].iloc[0]) is True
+        # N=30 satisfies minimum N=29 for zero-miss power, but M=2/30 gives U_95 ~= 0.195 >= 0.10
+        assert bool(per_seed.loc[per_seed["seed"] == 0, "meets_min_test_defects_for_zero_miss"].iloc[0]) is True
+        assert bool(per_seed.loc[per_seed["seed"] == 0, "meets_test_criteria"].iloc[0]) is False
+        # Seed 1 (0/30) gives U_95 ~= 0.095 < 0.10
+        assert bool(per_seed.loc[per_seed["seed"] == 1, "meets_test_criteria"].iloc[0]) is True
 
         summary = aggregate_rolling_results(rolling_df)
         row = summary.iloc[0]
         assert row["worst_seed"] == 0
         assert row["worst_seed_M"] == 2
         assert row["worst_seed_N"] == 30
+        assert bool(row["meets_test_criteria"]) is False
 
     def test_phase_label_cutoff_applied_in_run_one(self, tmp_path: Path):
         from run_experiment import _apply_phase_label_cutoffs
@@ -1900,6 +1907,536 @@ class TestReviewBugFixes:
         assert len(res_low) > 0
         assert res_low[0]["n_def_test"] == 4
         assert res_low[0]["meets_test_criteria"] is False
+
+
+class TestFlakyHandlingSpec:
+    """Comprehensive tests (Scenarios A-I) matching section 1 'Flacky тести' of PROEKTNI RISHENNYA."""
+
+    @staticmethod
+    def _build_env_project(tmp_path: Path, project: str, job_sha_rows, patch_rows, run_rows_with_env):
+        import simulator
+        simulator._GLOBAL_JOB_TO_SHA_CACHE = None
+        proj_dir = tmp_path / project
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([{"tr_job_id": j, "git_commit_id": s} for j, s in job_sha_rows]).to_csv(
+            tmp_path / "tr_all_built_commits.csv", index=False
+        )
+        pd.DataFrame([{"sha": s, "name": f} for s, f in patch_rows]).to_csv(
+            proj_dir / f"{project}-patches.csv", index=False
+        )
+        recs = []
+        for row in run_rows_with_env:
+            j, t, d, f, e, env = row
+            rec = {
+                "travisJobId": j, "testName": t, "duration": d,
+                "count": 1, "failures": f, "errors": e, "skipped": 0,
+            }
+            if env != "__OMIT_COL__":
+                rec["environment_id"] = env
+            recs.append(rec)
+        pd.DataFrame(recs).to_csv(proj_dir / f"{project}.csv", index=False)
+
+    def test_scenario_a_confirmed_flaky_same_env(self, tmp_path: Path):
+        from run_experiment import build_project_data, filter_valid_pairs
+        from simulator import CIHistorySimulator
+
+        proj = "scen_a_proj"
+        self._build_env_project(
+            tmp_path, proj,
+            job_sha_rows=[(1, "A"), (2, "A")],
+            patch_rows=[("A", "App.java")],
+            run_rows_with_env=[
+                (1, "T_flaky", 5.0, 1, 0, "linux-jdk11"),  # FAIL
+                (2, "T_flaky", 5.0, 0, 0, "linux-jdk11"),  # PASS same env
+            ],
+        )
+        sim = CIHistorySimulator(tmp_path, proj)
+        tr = sim.reveal_ground_truth("A").test_results["T_flaky"]
+        assert tr.flaky is True
+        assert tr.label == 0
+        assert tr.label_status == "confirmed_flaky"
+        assert tr.environment_consistent is True
+        assert tr.attempt_count == 2
+
+        df_raw = build_project_data(sim, policy="confirmed_new_fail")
+        df_clean, _ = filter_valid_pairs(df_raw, include_fallback_parents=True, verbose=False)
+        rows_t = df_clean[df_clean["testName"] == "T_flaky"]
+        # One single negative training example for (commit, test), never two separate samples
+        assert len(rows_t) == 1
+        assert rows_t["label"].iloc[0] == 0.0
+        assert bool(rows_t["flaky"].iloc[0]) is True
+
+    def test_scenario_b_different_environments_not_flaky(self, tmp_path: Path):
+        from simulator import CIHistorySimulator
+
+        proj = "scen_b_proj"
+        self._build_env_project(
+            tmp_path, proj,
+            job_sha_rows=[(1, "A"), (2, "A")],
+            patch_rows=[("A", "App.java")],
+            run_rows_with_env=[
+                (1, "T_env", 5.0, 1, 0, "jdk8"),   # FAIL in env1
+                (2, "T_env", 5.0, 0, 0, "jdk11"),  # PASS in env2
+            ],
+        )
+        sim = CIHistorySimulator(tmp_path, proj)
+        tr = sim.reveal_ground_truth("A").test_results["T_env"]
+        assert tr.flaky is False
+        assert tr.label is None
+        assert tr.label_status == "ambiguous_current_diff_env"
+        assert tr.environment_consistent is False
+
+    def test_scenario_c_unknown_environment_not_confirmed_flaky(self, tmp_path: Path):
+        from simulator import CIHistorySimulator
+
+        proj = "scen_c_proj"
+        self._build_env_project(
+            tmp_path, proj,
+            job_sha_rows=[(1, "A"), (2, "A")],
+            patch_rows=[("A", "App.java")],
+            run_rows_with_env=[
+                (1, "T_noenv", 5.0, 1, 0, "__OMIT_COL__"),
+                (2, "T_noenv", 5.0, 0, 0, "__OMIT_COL__"),
+            ],
+        )
+        sim = CIHistorySimulator(tmp_path, proj)
+        tr = sim.reveal_ground_truth("A").test_results["T_noenv"]
+        assert tr.flaky is False
+        assert tr.label is None
+        assert tr.label_status == "ambiguous_current_unknown_env"
+        assert tr.environment_consistent is None
+
+    def test_scenario_d_flaky_duration_total_and_unknown_cost_budget(self, tmp_path: Path):
+        from evaluate import evaluate_selection
+        from features import build_features
+        from run_experiment import build_project_data
+        from simulator import CIHistorySimulator
+
+        proj = "scen_d_proj"
+        self._build_env_project(
+            tmp_path, proj,
+            job_sha_rows=[(1, "A"), (2, "A"), (3, "B")],
+            patch_rows=[("A", "App.java"), ("B", "App.java")],
+            run_rows_with_env=[
+                (1, "T_retry", 10.0, 1, 0, "env1"),  # attempt 1: 10s
+                (2, "T_retry", 10.0, 0, 0, "env1"),  # attempt 2: 10s -> total 20s
+                (3, "T_retry", 10.0, 0, 0, "env1"),  # B: single 10s run
+            ],
+        )
+        sim = CIHistorySimulator(tmp_path, proj)
+        tr_a = sim.reveal_ground_truth("A").test_results["T_retry"]
+        assert tr_a.actual_duration == pytest.approx(10.0)
+        assert tr_a.actual_duration_total == pytest.approx(20.0)
+        assert tr_a.attempt_count == 2
+
+        # Historical per-run duration feature on B must still be 10.0 (not 20.0)
+        feat_b = build_features(sim, "B")
+        assert feat_b["duration_median_20"].iloc[0] == pytest.approx(10.0)
+
+        df_a = build_project_data(sim, policy="confirmed_new_fail")
+        df_a_only = df_a[df_a["commit"] == "A"].copy()
+        res_a = evaluate_selection(df_a_only, np.ones(len(df_a_only), dtype=bool), "retest_all", alpha=0.10)
+        assert res_a["selected_test_duration"] == pytest.approx(20.0)
+        assert res_a["selected_attempts"] == 2
+        assert res_a["extra_retry_attempts_selected"] == 1
+
+        # Unknown cost (NaN) must never be replaced with 0.0
+        df_unk = pd.DataFrame([
+            {"commit_idx": 0, "testName": "t_unk", "label": None, "actual_duration_total": np.nan, "attempt_count": 1},
+        ])
+        res_unk = evaluate_selection(df_unk, np.array([True]), "global_conformal", alpha=0.10)
+        assert res_unk["n_selected"] == 1
+        assert res_unk["pct_selected_unknown_duration"] == pytest.approx(1.0)
+        assert np.isnan(res_unk["pct_duration_saved"])
+
+    def test_scenario_e_flaky_and_confirmed_regression_same_commit(self, tmp_path: Path):
+        from evaluate import compute_cmr
+        from simulator import CIHistorySimulator
+
+        proj = "scen_e_proj"
+        self._build_env_project(
+            tmp_path, proj,
+            job_sha_rows=[(1, "P"), (2, "C"), (3, "C")],
+            patch_rows=[("P", "App.java"), ("C", "App.java")],
+            run_rows_with_env=[
+                (1, "TestA", 1.0, 0, 0, "env1"),  # parent pass
+                (1, "TestB", 1.0, 0, 0, "env1"),  # parent pass
+                (2, "TestA", 2.0, 1, 0, "env1"),  # TestA: FAIL -> PASS (flaky)
+                (3, "TestA", 2.0, 0, 0, "env1"),
+                (2, "TestB", 3.0, 1, 0, "env1"),  # TestB: FAIL (confirmed regression)
+                (3, "TestB", 3.0, 1, 0, "env1"),
+            ],
+        )
+        sim = CIHistorySimulator(tmp_path, proj)
+        gt = sim.reveal_ground_truth("C")
+        assert gt.test_results["TestA"].label == 0
+        assert gt.test_results["TestA"].flaky is True
+        assert gt.test_results["TestB"].label == 1
+
+        df_c = pd.DataFrame([
+            {"commit_idx": 1, "testName": "TestA", "label": gt.test_results["TestA"].label},
+            {"commit_idx": 1, "testName": "TestB", "label": gt.test_results["TestB"].label},
+        ])
+        # Selecting only flaky TestA misses the regression -> CMR = 1.0
+        assert compute_cmr(df_c, np.array([True, False])) == pytest.approx(1.0)
+        # Selecting TestB detects the regression -> CMR = 0.0
+        assert compute_cmr(df_c, np.array([False, True])) == pytest.approx(0.0)
+
+    def test_scenario_f_flaky_only_commit_cmr_budget_conformal(self):
+        from conformal import compute_conformal_scores, compute_tau_residual
+        from evaluate import evaluate_selection
+
+        # Flaky-only commit 0 + confirmed commit 1 (both with flaky + regression)
+        df = pd.DataFrame([
+            {"commit_idx": 0, "testName": "A_flaky", "label": 0, "flaky": True, "actual_duration_total": 12.0, "attempt_count": 2, "in_candidate_inventory": True, "_prob": 0.95},
+            {"commit_idx": 1, "testName": "A_flaky", "label": 0, "flaky": True, "actual_duration_total": 10.0, "attempt_count": 2, "in_candidate_inventory": True, "_prob": 0.90},
+            {"commit_idx": 1, "testName": "B_reg", "label": 1, "flaky": False, "actual_duration_total": 5.0, "attempt_count": 1, "in_candidate_inventory": True, "_prob": 0.40},
+        ])
+        scores = compute_conformal_scores(df, df["_prob"].values)
+        # Commit 0 is flaky-only (no score); Commit 1 score comes ONLY from B_reg (0.40), NOT A_flaky (0.90)
+        assert len(scores) == 1
+        assert scores[0] == pytest.approx(0.40)
+
+        # Residual risk tau still includes A_flaky probability before hitting B_reg at j*=2:
+        # sorted on commit 1: [0.90, 0.40] -> j*=2, R(1) = 1 - (1 - 0.40) = 0.40
+        tau = compute_tau_residual(df, df["_prob"].values, alpha=0.50)
+        assert tau == pytest.approx(0.40)
+
+        # Flaky-only test dataframe for CMR & budget check
+        df_flaky_only = df[df["commit_idx"] == 0].copy()
+        res_fo = evaluate_selection(df_flaky_only, np.array([True]), "global_conformal", alpha=0.10)
+        assert res_fo["n_defective_commits"] == 0
+        assert res_fo["cmr"] == pytest.approx(0.0)
+        assert res_fo["pct_tests_selected"] == pytest.approx(1.0)
+        assert res_fo["selected_test_duration"] == pytest.approx(12.0)
+
+    def test_scenario_g_unknown_label_excluded_train_included_budget(self):
+        from evaluate import evaluate_selection
+        from run_experiment import _validate_candidate_training_splits
+
+        df = pd.DataFrame([
+            {"commit_idx": 0, "testName": "t_pos", "label": 1.0, "label_status": "confirmed_new_fail", "current_status": "fail", "actual_duration_total": 4.0, "attempt_count": 1, "in_candidate_inventory": True},
+            {"commit_idx": 1, "testName": "t_unk", "label": np.nan, "label_status": "unknown_parent", "current_status": "fail", "actual_duration_total": 10.0, "attempt_count": 1, "in_candidate_inventory": True},
+            {"commit_idx": 2, "testName": "t_neg", "label": 0.0, "label_status": "no_new_fail", "current_status": "pass", "actual_duration_total": 6.0, "attempt_count": 1, "in_candidate_inventory": True},
+        ])
+        train_cand = df[df["in_candidate_inventory"] & df["label"].notna()]
+        assert len(train_cand) == 2
+        ok, _ = _validate_candidate_training_splits(train_cand, train_cand)
+        assert ok is True
+
+        # Selecting only t_unk on commit 1 and missing t_pos -> CMR = 1.0, t_unk in budget & indeterminate count
+        res = evaluate_selection(df, np.array([False, True, False]), "global_conformal", alpha=0.10)
+        assert res["n_defective_commits"] == 1
+        assert res["n_indeterminate_commits"] == 1
+        assert res["cmr"] == pytest.approx(1.0)
+        assert res["selected_test_duration"] == pytest.approx(10.0)
+        assert res["n_selected"] == 1
+
+    def test_scenario_h_non_inventory_tests_preserve_flaky_cost_and_cutoff(self, tmp_path: Path):
+        from run_experiment import _apply_phase_label_cutoffs, build_project_data, filter_valid_pairs
+        from simulator import CIHistorySimulator
+
+        proj = "scen_h_proj"
+        self._build_env_project(
+            tmp_path, proj,
+            job_sha_rows=[(1, "A"), (2, "B"), (10, "C"), (20, "B")],
+            patch_rows=[("A", "App.java"), ("B", "App.java"), ("C", "App.java")],
+            run_rows_with_env=[
+                (1, "T_cand", 1.0, 0, 0, "env1"),
+                (2, "T_cand", 1.0, 0, 0, "env1"),
+                (2, "T_extra_flaky", 7.0, 1, 0, "env1"),   # before C starts (job 10)
+                (10, "T_cand", 1.0, 0, 0, "env1"),         # phase cutoff = 10
+                (20, "T_extra_flaky", 7.0, 0, 0, "env1"),  # late rerun pass after cutoff=10
+            ],
+        )
+        sim = CIHistorySimulator(
+            tmp_path, proj,
+            test_inventory={"A": ["T_cand"], "B": ["T_cand"], "C": ["T_cand"]},
+        )
+        df_raw = build_project_data(sim, policy="confirmed_new_fail")
+        df_clean, _ = filter_valid_pairs(df_raw, include_fallback_parents=True, verbose=False)
+        extra = df_clean[(df_clean["commit"] == "B") & (df_clean["testName"] == "T_extra_flaky")]
+        assert len(extra) == 1
+        assert bool(extra["in_candidate_inventory"].iloc[0]) is False
+        assert bool(extra["flaky"].iloc[0]) is True
+        assert extra["label"].iloc[0] == 0.0
+        assert extra["actual_duration_total"].iloc[0] == pytest.approx(14.0)
+        assert int(extra["attempt_count"].iloc[0]) == 2
+
+        # Phase cutoff at C's start (job 10) must reset B/T_extra_flaky back to single job 2 fail (non-flaky, 7s, 1 attempt)
+        train_df = df_clean[df_clean["commit"] == "B"].copy()
+        prob_df = df_clean[df_clean["commit"] == "C"].copy()
+        tr_cut, _, _, _ = _apply_phase_label_cutoffs(
+            sim, "confirmed_new_fail", train_df, prob_df, pd.DataFrame(columns=train_df.columns), pd.DataFrame(columns=train_df.columns)
+        )
+        row_cut = tr_cut[tr_cut["testName"] == "T_extra_flaky"].iloc[0]
+        assert bool(row_cut["flaky"]) is False
+        assert int(row_cut["attempt_count"]) == 1
+        assert row_cut["actual_duration_total"] == pytest.approx(7.0)
+
+    def test_scenario_i_no_future_flaky_leakage_into_features_or_selection(self, tmp_path: Path):
+        from features import FEATURE_COLS, build_features
+        from simulator import CIHistorySimulator
+
+        for col in ("flaky", "flaky_reason", "actual_duration_total", "attempt_count", "environment_consistent"):
+            assert col not in FEATURE_COLS
+
+        feats = []
+        for idx, b_runs in enumerate([
+            [(2, "T1", 3.0, 0, 0, "env1")],                                 # future clean pass
+            [(2, "T1", 3.0, 1, 0, "env1"), (3, "T1", 9.0, 0, 0, "env1")],  # future flaky
+        ]):
+            sub = tmp_path / f"v_{idx}"
+            self._build_env_project(
+                sub, "leak_proj",
+                job_sha_rows=[(1, "A"), (2, "B")] + ([(3, "B")] if len(b_runs) > 1 else []),
+                patch_rows=[("A", "App.java"), ("B", "App.java")],
+                run_rows_with_env=[(1, "T1", 3.0, 0, 0, "env1")] + b_runs,
+            )
+            sim = CIHistorySimulator(sub, "leak_proj")
+            feats.append(build_features(sim, "B"))
+
+        pd.testing.assert_frame_equal(feats[0], feats[1])
+
+
+class TestStatisticalIntegrityAndCIs:
+    """Verify criteria logic, CI separation, rolling deduplication, and partial durations."""
+
+    def test_meets_test_criteria_requires_upper_95_below_alpha_in_pooled_and_holdout(self):
+        from evaluate import compute_exact_binomial_ci_counts
+        from run_experiment import (
+            aggregate_results,
+            aggregate_rolling_per_seed,
+            aggregate_rolling_results,
+        )
+
+        # Exact scenarios observed in wicket-bootstrap pooled rolling output:
+        #   alpha=0.15, M=3, N=49 -> U_95 ~= 0.1507 >= 0.15 -> False
+        #   alpha=0.20, M=7, N=49 -> U_95 ~= 0.2516 >= 0.20 -> False
+        #   alpha=0.15, M=2, N=49 -> U_95 ~= 0.1230 < 0.15  -> True
+        #   alpha=0.10, M=1, N=49 -> U_95 ~= 0.0932 < 0.10  -> True
+        #   alpha=0.05, M=0, N=49 -> U_95 ~= 0.0593 >= 0.05 -> False
+        cases = [
+            ("residual_risk", 0.15, 3, 49, False),
+            ("residual_risk", 0.20, 7, 49, False),
+            ("global_conformal", 0.15, 2, 49, True),
+            ("residual_risk", 0.10, 1, 49, True),
+            ("global_conformal", 0.05, 0, 49, False),
+        ]
+        rolling_rows = []
+        holdout_rows = []
+        for method, alpha, m, n, expected in cases:
+            cmr, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(m, n)
+            rolling_rows.append({
+                "project": "p1", "seed": 0, "window": 0, "method": method, "alpha": alpha,
+                "status": "ok", "sufficient_for_nonzero_threshold": True,
+                "n_def_conf": 25, "n_def_test": n, "n_missed_test": m, "cmr": cmr,
+                "pct_tests_selected": 0.3, "pct_duration_saved": 0.7,
+            })
+            holdout_rows.append({
+                "project": "p1", "method": method, "alpha": alpha, "seed": 0,
+                "cmr": cmr, "pct_tests_selected": 0.3, "pct_duration_saved": 0.7,
+                "pct_duration_selected": 0.3, "ttff": 1.0, "apfdc": 0.8, "pr_auc_test": 0.5,
+                "n_defective_commits": n, "n_missed_defective_commits": m,
+                "n_def_conf_calib": 25, "n_def_test": n,
+                "cmr_clopper_pearson_one_sided_upper_95": up95,
+                "cmr_clopper_pearson_two_sided_low": ex_lo,
+                "cmr_clopper_pearson_two_sided_high": ex_hi,
+                "meets_conf_criteria": True,
+            })
+
+        per_seed = aggregate_rolling_per_seed(pd.DataFrame(rolling_rows))
+        pooled = aggregate_rolling_results(pd.DataFrame(rolling_rows))
+        table = aggregate_results(holdout_rows)
+
+        for method, alpha, _, _, expected in cases:
+            ps_row = per_seed[(per_seed["method"] == method) & (per_seed["alpha"] == alpha)].iloc[0]
+            po_row = pooled[(pooled["method"] == method) & (pooled["alpha"] == alpha)].iloc[0]
+            tb_row = table[(table["method"] == method) & (table["alpha"] == alpha)].iloc[0]
+            assert bool(ps_row["meets_test_criteria"]) is expected
+            assert bool(po_row["meets_test_criteria"]) is expected
+            assert bool(tb_row["meets_test_criteria"]) is expected
+
+    def test_ci_bounds_never_conflated_across_per_seed_and_pooled(self):
+        from scipy.stats import beta as sp_beta, norm as sp_norm
+        from evaluate import evaluate_selection
+        from run_experiment import aggregate_rolling_per_seed, aggregate_rolling_results
+
+        # Check all representative M/N pairs (M=0, 1, 2, 3, 7 over N=49; M=0, 6 over N=30)
+        z = float(sp_norm.ppf(0.975))
+        z2 = z * z
+        for m, n in [(0, 49), (1, 49), (2, 49), (3, 49), (7, 49), (0, 30), (6, 30)]:
+            rolling_df = pd.DataFrame([
+                {
+                    "project": "p1", "seed": 0, "window": 0, "method": "global_conformal", "alpha": 0.10,
+                    "status": "ok", "sufficient_for_nonzero_threshold": True,
+                    "n_def_conf": 25, "n_def_test": n, "n_missed_test": m, "cmr": m / n,
+                    "pct_tests_selected": 0.4, "pct_duration_saved": 0.6,
+                },
+            ])
+            per_seed = aggregate_rolling_per_seed(rolling_df).iloc[0]
+            pooled = aggregate_rolling_results(rolling_df).iloc[0]
+
+            expected_cp_1s = float(1.0 - 0.05 ** (1.0 / n)) if m == 0 else float(sp_beta.ppf(0.95, m + 1, n - m))
+            expected_cp_2s_lo = 0.0 if m == 0 else float(sp_beta.ppf(0.025, m, n - m + 1))
+            expected_cp_2s_hi = float(sp_beta.ppf(0.975, m + 1, n - m))
+            p_hat = m / n
+            denom = 1.0 + z2 / n
+            centre = (p_hat + z2 / (2.0 * n)) / denom
+            spread = z * np.sqrt(p_hat * (1.0 - p_hat) / n + z2 / (4.0 * n * n)) / denom
+            expected_wilson_lo = float(np.clip(centre - spread, 0.0, 1.0))
+            expected_wilson_hi = float(np.clip(centre + spread, 0.0, 1.0))
+
+            assert per_seed["pooled_cmr_clopper_pearson_one_sided_upper_95"] == pytest.approx(expected_cp_1s)
+            assert per_seed["pooled_cmr_clopper_pearson_two_sided_low"] == pytest.approx(expected_cp_2s_lo)
+            assert per_seed["pooled_cmr_clopper_pearson_two_sided_high"] == pytest.approx(expected_cp_2s_hi)
+            assert per_seed["pooled_cmr_wilson_two_sided_low"] == pytest.approx(expected_wilson_lo)
+            assert per_seed["pooled_cmr_wilson_two_sided_high"] == pytest.approx(expected_wilson_hi)
+
+            # Pooled summary must match per-seed worst seed cleanly without mixing bounds
+            assert pooled["worst_seed_clopper_pearson_one_sided_upper_95"] == pytest.approx(expected_cp_1s)
+            assert pooled["worst_seed_clopper_pearson_two_sided_low"] == pytest.approx(expected_cp_2s_lo)
+            assert pooled["worst_seed_clopper_pearson_two_sided_high"] == pytest.approx(expected_cp_2s_hi)
+            assert pooled["worst_seed_wilson_two_sided_low"] == pytest.approx(expected_wilson_lo)
+            assert pooled["worst_seed_wilson_two_sided_high"] == pytest.approx(expected_wilson_hi)
+
+            # One-sided CP upper bound must be strictly below two-sided CP high and distinct from Wilson upper
+            assert expected_cp_1s < expected_cp_2s_hi
+            assert abs(expected_cp_1s - expected_wilson_hi) > 1e-3
+
+        # Also check evaluate_selection returns all 3 separated CI kinds cleanly
+        df_ev = pd.DataFrame({
+            "commit_idx": list(range(49)),
+            "testName": ["t0"] * 49,
+            "label": [1] * 49,
+            "actual_duration_total": [1.0] * 49,
+            "_prob": [0.9] * 49,
+        })
+        res = evaluate_selection(df_ev, np.ones(49, dtype=bool), "global_conformal", alpha=0.10)
+        assert res["cmr_clopper_pearson_one_sided_upper_95"] == pytest.approx(1.0 - 0.05 ** (1.0 / 49.0))
+        assert res["cmr_clopper_pearson_two_sided_high"] == pytest.approx(float(sp_beta.ppf(0.975, 1, 49)))
+        assert res["cmr_clopper_pearson_one_sided_upper_95"] < res["cmr_wilson_two_sided_high"]
+
+    def test_rolling_defective_commits_non_overlapping_and_deduplicated(self):
+        from models import rolling_time_splits
+        from run_experiment import aggregate_rolling_per_seed, aggregate_rolling_results
+
+        # 1. Verify rolling_time_splits produces zero overlapping test commits across varied n and k
+        for n_commits in (40, 77, 100, 123, 333):
+            df_c = pd.DataFrame({
+                "commit_idx": list(range(n_commits)),
+                "commit": [f"sha_{i}" for i in range(n_commits)],
+                "testName": ["T1"] * n_commits,
+                "label": [1 if i % 4 == 0 else 0 for i in range(n_commits)],
+            })
+            for k_splits in (1, 2, 3, 4, 5):
+                splits = rolling_time_splits(df_c, n_splits=k_splits)
+                seen_test = set()
+                for _, _, _, test_df in splits:
+                    cids = set(test_df["commit_idx"].unique())
+                    assert not (seen_test & cids)
+                    seen_test.update(cids)
+
+        # 2. If rolling_df ever contains overlapping defective commit IDs across windows,
+        # aggregate_rolling_per_seed / aggregate_rolling_results must deduplicate them
+        dup_rolling = pd.DataFrame([
+            {
+                "project": "p1", "seed": 0, "window": 0, "method": "global_conformal", "alpha": 0.10,
+                "status": "ok", "sufficient_for_nonzero_threshold": True,
+                "n_def_conf": 20, "n_def_test": 3, "n_missed_test": 1,
+                "defective_test_commit_ids": "sha_10;sha_11;sha_12",
+                "missed_test_commit_ids": "sha_11",
+                "cmr": 1.0 / 3.0, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6,
+            },
+            {
+                "project": "p1", "seed": 0, "window": 1, "method": "global_conformal", "alpha": 0.10,
+                "status": "ok", "sufficient_for_nonzero_threshold": True,
+                "n_def_conf": 20, "n_def_test": 3, "n_missed_test": 1,
+                "defective_test_commit_ids": "sha_12;sha_13;sha_14",
+                "missed_test_commit_ids": "sha_12",
+                "cmr": 1.0 / 3.0, "pct_tests_selected": 0.4, "pct_duration_saved": 0.6,
+            },
+        ])
+        per_seed = aggregate_rolling_per_seed(dup_rolling).iloc[0]
+        pooled = aggregate_rolling_results(dup_rolling).iloc[0]
+        # Unique defective commits = {sha_10..sha_14} -> 5 (not 6); unique missed = {sha_11, sha_12} -> 2
+        assert per_seed["pooled_n_def_test"] == 5
+        assert per_seed["pooled_n_missed_test"] == 2
+        assert per_seed["pooled_overlap_defective_commits"] == 1
+        assert per_seed["pooled_cmr"] == pytest.approx(2.0 / 5.0)
+        assert pooled["worst_seed_N"] == 5
+        assert pooled["worst_seed_M"] == 2
+        assert pooled["pooled_overlap_defective_commits_max"] == 1
+
+    def test_partial_unknown_attempt_duration_never_returns_partial_sum(self, tmp_path: Path):
+        import simulator
+        from evaluate import compute_budget_saved, evaluate_selection
+        from run_experiment import build_project_data
+        from simulator import CIHistorySimulator
+
+        simulator._GLOBAL_JOB_TO_SHA_CACHE = None
+
+        proj = "partial_dur_proj"
+        proj_dir = tmp_path / proj
+        proj_dir.mkdir(parents=True)
+        pd.DataFrame([
+            {"tr_job_id": 1, "git_commit_id": "A"},
+            {"tr_job_id": 2, "git_commit_id": "A"},
+            {"tr_job_id": 3, "git_commit_id": "B"},
+        ]).to_csv(tmp_path / "tr_all_built_commits.csv", index=False)
+        pd.DataFrame([
+            {"sha": "A", "name": "App.java"},
+            {"sha": "B", "name": "App.java"},
+        ]).to_csv(proj_dir / f"{proj}-patches.csv", index=False)
+        pd.DataFrame([
+            # T_partial_flaky: attempt 1 = 12.0s fail, attempt 2 = NaN pass (same env1 -> still confirmed_flaky!)
+            {"travisJobId": 1, "testName": "T_partial_flaky", "duration": 12.0, "count": 1, "failures": 1, "errors": 0, "skipped": 0, "environment_id": "env1"},
+            {"travisJobId": 2, "testName": "T_partial_flaky", "duration": np.nan, "count": 1, "failures": 0, "errors": 0, "skipped": 0, "environment_id": "env1"},
+            # T_neg_corrupt: negative duration (-5.0s) treated as unknown + second attempt 4.0s -> partial_unknown
+            {"travisJobId": 1, "testName": "T_neg_corrupt", "duration": -5.0, "count": 1, "failures": 0, "errors": 0, "skipped": 0, "environment_id": "env1"},
+            {"travisJobId": 2, "testName": "T_neg_corrupt", "duration": 4.0, "count": 1, "failures": 0, "errors": 0, "skipped": 0, "environment_id": "env1"},
+            # T_complete_reg: single known run 6.0s -> complete
+            {"travisJobId": 3, "testName": "T_complete_reg", "duration": 6.0, "count": 1, "failures": 1, "errors": 0, "skipped": 0, "environment_id": "env1"},
+        ]).to_csv(proj_dir / f"{proj}.csv", index=False)
+
+        sim = CIHistorySimulator(tmp_path, proj)
+        gt_a = sim.reveal_ground_truth("A")
+        tr_pf = gt_a.test_results["T_partial_flaky"]
+        # Flaky classification under identical environment_id remains unchanged
+        assert tr_pf.flaky is True
+        assert tr_pf.label == 0
+        assert tr_pf.label_status == "confirmed_flaky"
+        # Full actual_duration_total must NOT emit partial 12.0!
+        assert np.isnan(tr_pf.actual_duration_total)
+        assert tr_pf.duration_total_known is False
+        assert tr_pf.duration_total_status == "partial_unknown"
+        assert tr_pf.n_unknown_duration_attempts == 1
+        assert tr_pf.partial_duration_sum == pytest.approx(12.0)
+
+        tr_nc = gt_a.test_results["T_neg_corrupt"]
+        assert np.isnan(tr_nc.actual_duration_total)
+        assert tr_nc.duration_total_known is False
+        assert tr_nc.duration_total_status == "partial_unknown"
+        assert tr_nc.partial_duration_sum == pytest.approx(4.0)
+
+        df_all = build_project_data(sim, policy="confirmed_new_fail")
+        df_a = df_all[df_all["commit"] == "A"].copy()
+        assert df_a["actual_duration_total"].isna().all()
+        assert (~df_a["duration_total_known"].astype(bool)).all()
+        assert (df_a["duration_total_status"] == "partial_unknown").all()
+
+        budget_a = compute_budget_saved(df_a, np.ones(len(df_a), dtype=bool), duration_col="actual_duration_total")
+        assert np.isnan(budget_a["total_known_duration"])
+        assert np.isnan(budget_a["pct_duration_saved"])
+        assert budget_a["n_selected_unknown_duration"] == len(df_a)
+        assert budget_a["n_selected_partial_unknown_duration"] == len(df_a)
+        assert budget_a["pct_selected_unknown_duration"] == pytest.approx(1.0)
+
+        # When mixed with a complete test on commit B, partial sums remain excluded from finite duration sum
+        df_mix = df_all[df_all["testName"].isin(["T_partial_flaky", "T_complete_reg"])].copy()
+        res_mix = evaluate_selection(df_mix, np.ones(len(df_mix), dtype=bool), "retest_all", alpha=0.10)
+        assert res_mix["selected_test_duration"] == pytest.approx(6.0)
+        assert res_mix["n_selected_partial_unknown_duration"] >= 1
 
 
 if __name__ == "__main__":

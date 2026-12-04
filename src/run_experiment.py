@@ -131,8 +131,12 @@ MIN_DEFECTIVE_TEST = 5
 # Label statuses treated as indeterminate under confirmed_new_fail
 INDETERMINATE_STATUSES = {
     "unknown_parent",
+    "parent_skipped",
     "parent_mixed",
+    "current_skipped",
     "ambiguous_current",
+    "ambiguous_current_unknown_env",
+    "ambiguous_current_diff_env",
     "mixed_current",
     "unobserved_candidate",
     "missing",
@@ -144,6 +148,27 @@ def min_defective_for_nonzero_threshold(alpha: float) -> int:
     floor(alpha * (n + 1)) >= 1 (yielding a non-zero conformal threshold).
     """
     return max(1, int(math.ceil(1.0 / alpha - 1e-12)) - 1)
+
+
+def _required_test_defects_for_u95(alpha: float) -> int:
+    """Minimum integer N such that 1 - 0.05**(1/N) < alpha (59/29/19/14 for 5%/10%/15%/20%)."""
+    a = float(alpha)
+    if a <= 0.0:
+        return 10**9
+    if a >= 0.95:
+        return 1
+    return max(1, int(math.floor(math.log(0.05) / math.log(1.0 - a))) + 1)
+
+
+def _meets_test_criterion(upper_95: float, alpha: float, n_defective: int) -> bool:
+    """Test statistical criterion passes iff n_defective > 0 and the achieved
+    one-sided 95% Clopper-Pearson upper bound U_95 is strictly below target alpha.
+    """
+    return bool(
+        int(n_defective) > 0
+        and np.isfinite(upper_95)
+        and float(upper_95) < float(alpha)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -182,11 +207,19 @@ def build_project_data(
 
         labels: list = []
         durations: list[float] = []
+        durations_total: list[float] = []
+        dur_total_known_flags: list[bool] = []
+        dur_total_statuses: list[str] = []
+        n_unknown_dur_attempts: list[int] = []
+        partial_dur_sums: list[float] = []
+        attempt_counts: list[int] = []
         statuses: list[str] = []
         parent_statuses: list[str] = []
         current_statuses: list[str] = []
         parent_shas: list[Optional[str]] = []
         ambiguous_flags: list[bool] = []
+        flaky_flags: list[bool] = []
+        flaky_reasons: list[str] = []
         parent_sources: list[str] = []
 
         for row in df_features.itertuples(index=False):
@@ -197,6 +230,12 @@ def build_project_data(
                 tr = gt.test_results[test_name]
                 labels.append(tr.label)
                 durations.append(tr.actual_duration)
+                durations_total.append(getattr(tr, "actual_duration_total", tr.actual_duration))
+                dur_total_known_flags.append(bool(getattr(tr, "duration_total_known", not pd.isna(tr.actual_duration))))
+                dur_total_statuses.append(str(getattr(tr, "duration_total_status", "complete" if not pd.isna(tr.actual_duration) else "all_unknown")))
+                n_unknown_dur_attempts.append(int(getattr(tr, "n_unknown_duration_attempts", 0)))
+                partial_dur_sums.append(float(getattr(tr, "partial_duration_sum", tr.actual_duration)))
+                attempt_counts.append(int(getattr(tr, "attempt_count", tr.n_attempts)))
                 statuses.append(tr.label_status)
                 parent_statuses.append(tr.parent_status)
                 current_statuses.append(tr.current_status)
@@ -207,16 +246,26 @@ def build_project_data(
                     getattr(tr, "mixed_outcomes_same_sha", False),
                 )
                 ambiguous_flags.append(bool(ambig))
+                flaky_flags.append(bool(getattr(tr, "flaky", False)))
+                flaky_reasons.append(str(getattr(tr, "flaky_reason", "")))
                 parent_sources.append(tr.parent_source)
             else:
                 # Candidate test from pre-run inventory not observed in CI logs for this SHA
                 labels.append(None)
                 durations.append(float("nan"))
+                durations_total.append(float("nan"))
+                dur_total_known_flags.append(False)
+                dur_total_statuses.append("unobserved")
+                n_unknown_dur_attempts.append(0)
+                partial_dur_sums.append(float("nan"))
+                attempt_counts.append(0)
                 statuses.append("unobserved_candidate")
                 parent_statuses.append("unknown")
                 current_statuses.append("unobserved")
                 parent_shas.append(None)
                 ambiguous_flags.append(False)
+                flaky_flags.append(False)
+                flaky_reasons.append("")
                 p_src = sim.get_parent_source(sha) if has_get_parent_source else "none"
                 parent_sources.append(p_src)
 
@@ -224,6 +273,12 @@ def build_project_data(
         df_features["in_candidate_inventory"] = True
         df_features["label"] = pd.Series(labels, dtype="object")
         df_features["actual_duration"] = durations
+        df_features["actual_duration_total"] = durations_total
+        df_features["duration_total_known"] = dur_total_known_flags
+        df_features["duration_total_status"] = dur_total_statuses
+        df_features["n_unknown_duration_attempts"] = n_unknown_dur_attempts
+        df_features["partial_duration_sum"] = partial_dur_sums
+        df_features["attempt_count"] = attempt_counts
         df_features["label_status"] = statuses
         df_features["label_attribution"] = statuses  # backward-compatible alias
         df_features["parent_status"] = parent_statuses
@@ -231,6 +286,8 @@ def build_project_data(
         df_features["parent_sha"] = parent_shas
         df_features["ambiguous_outcome_same_sha"] = ambiguous_flags
         df_features["mixed_outcomes_same_sha"] = ambiguous_flags  # backward-compatible alias
+        df_features["flaky"] = flaky_flags
+        df_features["flaky_reason"] = flaky_reasons
         df_features["parent_source"] = parent_sources
 
     # Union tests that appeared ONLY in reveal_ground_truth(sha)
@@ -260,6 +317,12 @@ def build_project_data(
                 "in_candidate_inventory": False,
                 "label": tr.label,
                 "actual_duration": tr.actual_duration,
+                "actual_duration_total": getattr(tr, "actual_duration_total", tr.actual_duration),
+                "duration_total_known": bool(getattr(tr, "duration_total_known", not pd.isna(tr.actual_duration))),
+                "duration_total_status": str(getattr(tr, "duration_total_status", "complete" if not pd.isna(tr.actual_duration) else "all_unknown")),
+                "n_unknown_duration_attempts": int(getattr(tr, "n_unknown_duration_attempts", 0)),
+                "partial_duration_sum": float(getattr(tr, "partial_duration_sum", tr.actual_duration)),
+                "attempt_count": int(getattr(tr, "attempt_count", tr.n_attempts)),
                 "label_status": tr.label_status,
                 "label_attribution": tr.label_status,
                 "parent_status": tr.parent_status,
@@ -267,6 +330,8 @@ def build_project_data(
                 "parent_sha": tr.parent_sha,
                 "ambiguous_outcome_same_sha": ambig,
                 "mixed_outcomes_same_sha": ambig,
+                "flaky": bool(getattr(tr, "flaky", False)),
+                "flaky_reason": str(getattr(tr, "flaky_reason", "")),
                 "parent_source": tr.parent_source,
             })
             extra_rows.append(rec)
@@ -456,12 +521,66 @@ def _apply_phase_label_cutoffs(
                     cur_df.at[idx, "label"] = np.nan if tr.label is None else float(tr.label)
                     if "label_status" in cur_df.columns:
                         cur_df.at[idx, "label_status"] = tr.label_status
+                    if "label_attribution" in cur_df.columns:
+                        cur_df.at[idx, "label_attribution"] = tr.label_status
+                    if "parent_status" in cur_df.columns:
+                        cur_df.at[idx, "parent_status"] = tr.parent_status
+                    if "current_status" in cur_df.columns:
+                        cur_df.at[idx, "current_status"] = tr.current_status
                     if "actual_duration" in cur_df.columns:
                         cur_df.at[idx, "actual_duration"] = tr.actual_duration
+                    if "actual_duration_total" in cur_df.columns:
+                        cur_df.at[idx, "actual_duration_total"] = getattr(tr, "actual_duration_total", tr.actual_duration)
+                    if "duration_total_known" in cur_df.columns:
+                        cur_df.at[idx, "duration_total_known"] = bool(getattr(tr, "duration_total_known", not pd.isna(tr.actual_duration)))
+                    if "duration_total_status" in cur_df.columns:
+                        cur_df.at[idx, "duration_total_status"] = str(getattr(tr, "duration_total_status", "complete" if not pd.isna(tr.actual_duration) else "all_unknown"))
+                    if "n_unknown_duration_attempts" in cur_df.columns:
+                        cur_df.at[idx, "n_unknown_duration_attempts"] = int(getattr(tr, "n_unknown_duration_attempts", 0))
+                    if "partial_duration_sum" in cur_df.columns:
+                        cur_df.at[idx, "partial_duration_sum"] = float(getattr(tr, "partial_duration_sum", tr.actual_duration))
+                    if "attempt_count" in cur_df.columns:
+                        cur_df.at[idx, "attempt_count"] = int(getattr(tr, "attempt_count", tr.n_attempts))
+                    if "flaky" in cur_df.columns:
+                        cur_df.at[idx, "flaky"] = bool(getattr(tr, "flaky", False))
+                    if "flaky_reason" in cur_df.columns:
+                        cur_df.at[idx, "flaky_reason"] = str(getattr(tr, "flaky_reason", ""))
+                    if "ambiguous_outcome_same_sha" in cur_df.columns:
+                        cur_df.at[idx, "ambiguous_outcome_same_sha"] = bool(tr.mixed_outcomes_same_sha)
+                    if "mixed_outcomes_same_sha" in cur_df.columns:
+                        cur_df.at[idx, "mixed_outcomes_same_sha"] = bool(tr.mixed_outcomes_same_sha)
                 else:
                     cur_df.at[idx, "label"] = np.nan
                     if "label_status" in cur_df.columns:
                         cur_df.at[idx, "label_status"] = "unobserved_candidate"
+                    if "label_attribution" in cur_df.columns:
+                        cur_df.at[idx, "label_attribution"] = "unobserved_candidate"
+                    if "parent_status" in cur_df.columns:
+                        cur_df.at[idx, "parent_status"] = "unknown"
+                    if "current_status" in cur_df.columns:
+                        cur_df.at[idx, "current_status"] = "unobserved"
+                    if "actual_duration" in cur_df.columns:
+                        cur_df.at[idx, "actual_duration"] = np.nan
+                    if "actual_duration_total" in cur_df.columns:
+                        cur_df.at[idx, "actual_duration_total"] = np.nan
+                    if "duration_total_known" in cur_df.columns:
+                        cur_df.at[idx, "duration_total_known"] = False
+                    if "duration_total_status" in cur_df.columns:
+                        cur_df.at[idx, "duration_total_status"] = "unobserved"
+                    if "n_unknown_duration_attempts" in cur_df.columns:
+                        cur_df.at[idx, "n_unknown_duration_attempts"] = 0
+                    if "partial_duration_sum" in cur_df.columns:
+                        cur_df.at[idx, "partial_duration_sum"] = np.nan
+                    if "attempt_count" in cur_df.columns:
+                        cur_df.at[idx, "attempt_count"] = 0
+                    if "flaky" in cur_df.columns:
+                        cur_df.at[idx, "flaky"] = False
+                    if "flaky_reason" in cur_df.columns:
+                        cur_df.at[idx, "flaky_reason"] = ""
+                    if "ambiguous_outcome_same_sha" in cur_df.columns:
+                        cur_df.at[idx, "ambiguous_outcome_same_sha"] = False
+                    if "mixed_outcomes_same_sha" in cur_df.columns:
+                        cur_df.at[idx, "mixed_outcomes_same_sha"] = False
         phases[i] = cur_df
 
     return phases[0], phases[1], phases[2], phases[3]
@@ -712,6 +831,7 @@ def run_one(
             flush=True,
         )
 
+        eff_dur_col = "actual_duration_total" if "actual_duration_total" in test_df.columns else "actual_duration"
         rows = compare_all_methods(
             df_test=test_df,
             probs_test=probs_test,
@@ -719,7 +839,7 @@ def run_one(
             tau_residual=tau,
             alpha=alpha,
             rng=np.random.default_rng(seed + int(alpha * 1000)),
-            duration_col="actual_duration",
+            duration_col=eff_dur_col,
             df_val=conf_calib_df,
             probs_val=probs_conf_calib,
             top_k_budgets=TOP_K_BUDGETS,
@@ -781,7 +901,16 @@ def run_one(
             row["min_def_conf_nonzero"] = min_n
             row["sufficient_for_nonzero_threshold"] = suff
             row["meets_conf_criteria"] = bool(n_def_conf >= min_n)
-            row["meets_test_criteria"] = bool(n_def_test >= _required_test_defects_for_u95(alpha))
+            up95_row = float(
+                row.get(
+                    "cmr_clopper_pearson_one_sided_upper_95",
+                    row.get("cmr_upper_95", float("nan")),
+                )
+            )
+            row["meets_test_criteria"] = _meets_test_criterion(up95_row, alpha, n_def_test)
+            row["meets_min_test_defects_for_zero_miss"] = bool(
+                n_def_test >= _required_test_defects_for_u95(alpha)
+            )
             row["calibration_status"] = cal_status
             row["lambda"] = lambda_
             row["tau"] = tau
@@ -927,7 +1056,14 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         "pct_duration_selected", "ttff", "apfdc", "pr_auc_test",
     ]
     for opt_col in [
+        "n_selected_unknown_duration",
         "pct_selected_unknown_duration",
+        "n_selected_partial_unknown_duration",
+        "n_total_partial_unknown_duration",
+        "total_attempts",
+        "selected_attempts",
+        "extra_retry_attempts_selected",
+        "pct_attempts_selected",
         "ttff_median",
         "ttff_p90",
         "total_test_duration",
@@ -984,26 +1120,47 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
 
     worst_rows: list[dict] = []
     for (proj, method, alpha), grp in df.groupby(["project", "method", "alpha"], sort=True):
-        w_idx = grp["cmr"].idxmax()
+        sort_cols = []
+        if "cmr_clopper_pearson_one_sided_upper_95" in grp.columns:
+            sort_cols.append("cmr_clopper_pearson_one_sided_upper_95")
+        elif "cmr_upper_95" in grp.columns:
+            sort_cols.append("cmr_upper_95")
+        sort_cols.append("cmr")
+        w_idx = grp.sort_values(sort_cols, ascending=False).index[0]
         w = grp.loc[w_idx]
         w_n = int(w["n_defective_commits"]) if "n_defective_commits" in w else 0
         w_m = int(w["n_missed_defective_commits"]) if "n_missed_defective_commits" in w else 0
-        ex_lo = float(w["cmr_exact_ci_low"]) if "cmr_exact_ci_low" in w else float("nan")
-        ex_hi = float(w["cmr_exact_ci_high"]) if "cmr_exact_ci_high" in w else float("nan")
-        up95 = float(w["cmr_upper_95"]) if "cmr_upper_95" in w else float("nan")
-        if np.isnan(ex_hi) and w_n > 0:
+        ex_lo = float(w["cmr_clopper_pearson_two_sided_low"]) if "cmr_clopper_pearson_two_sided_low" in w else (
+            float(w["cmr_exact_ci_low"]) if "cmr_exact_ci_low" in w else float("nan")
+        )
+        ex_hi = float(w["cmr_clopper_pearson_two_sided_high"]) if "cmr_clopper_pearson_two_sided_high" in w else (
+            float(w["cmr_exact_ci_high"]) if "cmr_exact_ci_high" in w else float("nan")
+        )
+        up95 = float(w["cmr_clopper_pearson_one_sided_upper_95"]) if "cmr_clopper_pearson_one_sided_upper_95" in w else (
+            float(w["cmr_upper_95"]) if "cmr_upper_95" in w else float("nan")
+        )
+        w_lo = float(w["cmr_wilson_two_sided_low"]) if "cmr_wilson_two_sided_low" in w else (
+            float(w["cmr_ci_low"]) if "cmr_ci_low" in w else float("nan")
+        )
+        w_hi = float(w["cmr_wilson_two_sided_high"]) if "cmr_wilson_two_sided_high" in w else (
+            float(w["cmr_ci_high"]) if "cmr_ci_high" in w else float("nan")
+        )
+        if w_n > 0 and (np.isnan(ex_hi) or np.isnan(up95)):
             _, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(w_m, w_n)
+        if w_n > 0 and np.isnan(w_hi):
+            _, w_lo, w_hi = compute_wilson_ci_counts(w_m, w_n)
         n_conf_w = int(w["n_def_conf_calib"]) if "n_def_conf_calib" in w else 0
         meets_conf = (
             bool(w["meets_conf_criteria"])
             if "meets_conf_criteria" in w
             else bool(n_conf_w >= min_defective_for_nonzero_threshold(float(alpha)))
         )
-        meets_test = (
-            bool(w["meets_test_criteria"])
-            if "meets_test_criteria" in w
-            else bool(w_n >= _required_test_defects_for_u95(float(alpha)))
+        meets_test_worst = _meets_test_criterion(up95, float(alpha), w_n)
+        meets_test = bool(
+            meets_test_worst
+            and (bool(grp["meets_test_criteria"].all()) if "meets_test_criteria" in grp.columns else True)
         )
+        meets_min_n = bool(w_n >= _required_test_defects_for_u95(float(alpha)))
         worst_rows.append({
             "project": proj,
             "method": method,
@@ -1012,11 +1169,17 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
             "worst_seed_M": w_m,
             "worst_seed_N": w_n,
             "worst_seed_cmr": float(w["cmr"]),
+            "worst_seed_clopper_pearson_one_sided_upper_95": up95,
+            "worst_seed_clopper_pearson_two_sided_low": ex_lo,
+            "worst_seed_clopper_pearson_two_sided_high": ex_hi,
+            "worst_seed_wilson_two_sided_low": w_lo,
+            "worst_seed_wilson_two_sided_high": w_hi,
             "worst_seed_exact_ci_low": ex_lo,
             "worst_seed_exact_ci_high": ex_hi,
             "worst_seed_upper_95": up95,
             "meets_conf_criteria": meets_conf,
             "meets_test_criteria": meets_test,
+            "meets_min_test_defects_for_zero_miss": meets_min_n,
         })
     worst_df = pd.DataFrame(worst_rows)
     table = table.merge(worst_df, on=["project", "method", "alpha"], how="left")
@@ -1339,6 +1502,7 @@ def run_rolling(
         if not split_ok:
             reasons.append(split_reason)
 
+        min_test_req_map = {a: _required_test_defects_for_u95(a) for a in ALPHAS}
         if reasons:
             skip_reason = "; ".join(reasons)
             print(f"    [rolling] window {win_idx}: skip ({skip_reason})", flush=True)
@@ -1360,16 +1524,33 @@ def run_rolling(
                         "n_def_conf": n_def_conf,
                         "n_def_test": n_def_test,
                         "n_missed_test": 0,
+                        "defective_test_commit_ids": "",
+                        "missed_test_commit_ids": "",
                         "min_def_conf_nonzero": min_n,
                         "sufficient_for_nonzero_threshold": bool(n_def_conf >= min_n),
                         "cmr": float("nan"),
+                        "cmr_clopper_pearson_one_sided_upper_95": float("nan"),
+                        "cmr_clopper_pearson_two_sided_low": float("nan"),
+                        "cmr_clopper_pearson_two_sided_high": float("nan"),
+                        "cmr_wilson_two_sided_low": float("nan"),
+                        "cmr_wilson_two_sided_high": float("nan"),
                         "cmr_ci_low": float("nan"),
                         "cmr_ci_high": float("nan"),
                         "cmr_exact_ci_low": float("nan"),
                         "cmr_exact_ci_high": float("nan"),
                         "cmr_upper_95": float("nan"),
+                        "meets_test_criteria": False,
+                        "meets_min_test_defects_for_zero_miss": bool(n_def_test >= min_test_req_map[alpha]),
                         "pct_tests_selected": float("nan"),
                         "pct_duration_saved": float("nan"),
+                        "n_selected_unknown_duration": float("nan"),
+                        "pct_selected_unknown_duration": float("nan"),
+                        "n_selected_partial_unknown_duration": 0,
+                        "n_total_partial_unknown_duration": 0,
+                        "total_attempts": 0,
+                        "selected_attempts": 0,
+                        "extra_retry_attempts_selected": 0,
+                        "pct_attempts_selected": float("nan"),
                         "lambda": float("nan"),
                         "tau": float("nan"),
                         "cmr_minus_alpha": float("nan"),
@@ -1410,12 +1591,33 @@ def run_rolling(
                     ("residual_risk", select_tests_residual_all_commits(test_df, probs_test, tau)),
                 ]:
                     mask = test_df.index.isin(sel_df.index)
-                    indicators = _commit_miss_indicators(test_df, mask)
-                    n_def_w = int(len(indicators))
-                    n_missed_w = int(indicators.sum())
+                    def_sub = test_df[test_df["label"] == 1]
+                    use_sha_id = "commit" in test_df.columns
+                    def_commit_ids: list[str] = []
+                    missed_commit_ids: list[str] = []
+                    n_def_w = int(def_sub["commit_idx"].nunique())
+                    n_missed_w = 0
+                    if n_def_w > 0:
+                        sel_series = pd.Series(mask, index=test_df.index)
+                        for cid in np.sort(def_sub["commit_idx"].unique()):
+                            grp_c = def_sub[def_sub["commit_idx"] == cid]
+                            cid_key = (
+                                str(grp_c["commit"].iloc[0])
+                                if use_sha_id
+                                else f"idx:{int(cid)}"
+                            )
+                            def_commit_ids.append(cid_key)
+                            if not sel_series.loc[grp_c.index].any():
+                                n_missed_w += 1
+                                missed_commit_ids.append(cid_key)
+
                     cmr_val, ci_low, ci_high = compute_wilson_ci_counts(n_missed_w, n_def_w)
                     _, exact_lo, exact_hi, upper_95 = compute_exact_binomial_ci_counts(n_missed_w, n_def_w)
-                    budget = compute_budget_saved(test_df, mask)
+                    budget = compute_budget_saved(
+                        test_df,
+                        mask,
+                        duration_col=("actual_duration_total" if "actual_duration_total" in test_df.columns else "actual_duration"),
+                    )
 
                     rows.append({
                         "project": project,
@@ -1432,16 +1634,33 @@ def run_rolling(
                         "n_def_conf": n_def_conf,
                         "n_def_test": n_def_w,
                         "n_missed_test": n_missed_w,
+                        "defective_test_commit_ids": ";".join(def_commit_ids),
+                        "missed_test_commit_ids": ";".join(missed_commit_ids),
                         "min_def_conf_nonzero": min_n,
                         "sufficient_for_nonzero_threshold": suff,
                         "cmr": cmr_val,
+                        "cmr_clopper_pearson_one_sided_upper_95": upper_95,
+                        "cmr_clopper_pearson_two_sided_low": exact_lo,
+                        "cmr_clopper_pearson_two_sided_high": exact_hi,
+                        "cmr_wilson_two_sided_low": ci_low,
+                        "cmr_wilson_two_sided_high": ci_high,
                         "cmr_ci_low": ci_low,
                         "cmr_ci_high": ci_high,
                         "cmr_exact_ci_low": exact_lo,
                         "cmr_exact_ci_high": exact_hi,
                         "cmr_upper_95": upper_95,
+                        "meets_test_criteria": _meets_test_criterion(upper_95, alpha, n_def_w),
+                        "meets_min_test_defects_for_zero_miss": bool(n_def_w >= _required_test_defects_for_u95(alpha)),
                         "pct_tests_selected": budget["pct_tests_selected"],
                         "pct_duration_saved": budget["pct_duration_saved"],
+                        "n_selected_unknown_duration": budget["n_selected_unknown_duration"],
+                        "pct_selected_unknown_duration": budget["pct_selected_unknown_duration"],
+                        "n_selected_partial_unknown_duration": budget["n_selected_partial_unknown_duration"],
+                        "n_total_partial_unknown_duration": budget["n_total_partial_unknown_duration"],
+                        "total_attempts": budget["total_attempts"],
+                        "selected_attempts": budget["selected_attempts"],
+                        "extra_retry_attempts_selected": budget["extra_retry_attempts_selected"],
+                        "pct_attempts_selected": budget["pct_attempts_selected"],
                         "lambda": lambda_,
                         "tau": tau,
                         "cmr_minus_alpha": cmr_val - alpha,
@@ -1466,16 +1685,33 @@ def run_rolling(
                         "n_def_conf": n_def_conf,
                         "n_def_test": n_def_test,
                         "n_missed_test": 0,
+                        "defective_test_commit_ids": "",
+                        "missed_test_commit_ids": "",
                         "min_def_conf_nonzero": min_n,
                         "sufficient_for_nonzero_threshold": bool(n_def_conf >= min_n),
                         "cmr": float("nan"),
+                        "cmr_clopper_pearson_one_sided_upper_95": float("nan"),
+                        "cmr_clopper_pearson_two_sided_low": float("nan"),
+                        "cmr_clopper_pearson_two_sided_high": float("nan"),
+                        "cmr_wilson_two_sided_low": float("nan"),
+                        "cmr_wilson_two_sided_high": float("nan"),
                         "cmr_ci_low": float("nan"),
                         "cmr_ci_high": float("nan"),
                         "cmr_exact_ci_low": float("nan"),
                         "cmr_exact_ci_high": float("nan"),
                         "cmr_upper_95": float("nan"),
+                        "meets_test_criteria": False,
+                        "meets_min_test_defects_for_zero_miss": bool(n_def_test >= _required_test_defects_for_u95(alpha)),
                         "pct_tests_selected": float("nan"),
                         "pct_duration_saved": float("nan"),
+                        "n_selected_unknown_duration": float("nan"),
+                        "pct_selected_unknown_duration": float("nan"),
+                        "n_selected_partial_unknown_duration": 0,
+                        "n_total_partial_unknown_duration": 0,
+                        "total_attempts": 0,
+                        "selected_attempts": 0,
+                        "extra_retry_attempts_selected": 0,
+                        "pct_attempts_selected": float("nan"),
                         "lambda": float("nan"),
                         "tau": float("nan"),
                         "cmr_minus_alpha": float("nan"),
@@ -1500,19 +1736,20 @@ def run_rolling(
     return rows
 
 
-def _required_test_defects_for_u95(alpha: float) -> int:
-    """Minimum integer N such that 1 - 0.05^(1/N) <= alpha (59/29/14 for 5%/10%/20%)."""
-    if alpha >= 0.20 - 1e-9:
-        return 14
-    if alpha >= 0.15 - 1e-9:
-        return 19
-    if alpha >= 0.10 - 1e-9:
-        return 29
-    return 59
+def _parse_commit_id_set(val: Any) -> set:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return set()
+    s = str(val).strip()
+    if not s:
+        return set()
+    return {tok.strip() for tok in s.split(";") if tok.strip()}
 
 
 def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
-    """Compute exact Clopper-Pearson CI and U_95 on integer M/N per (project, seed, method, alpha)."""
+    """Compute pooled rolling CMR and separate Clopper-Pearson (one-sided 95% upper
+    bound vs two-sided 95% CI) and Wilson (two-sided 95% CI) bounds on deduplicated
+    integer M/N per (project, seed, method, alpha).
+    """
     if len(rolling_df) == 0:
         return pd.DataFrame()
 
@@ -1524,8 +1761,27 @@ def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
     for (proj, seed, method, alpha), grp in ok_df.groupby(
         ["project", "seed", "method", "alpha"], sort=True
     ):
-        n_def_sum = int(grp["n_def_test"].sum())
-        n_miss_sum = int(grp["n_missed_test"].sum())
+        if "window" in grp.columns:
+            grp = grp.drop_duplicates(subset=["window"], keep="first")
+
+        raw_def_sum = int(grp["n_def_test"].sum())
+        has_id_cols = (
+            "defective_test_commit_ids" in grp.columns
+            and "missed_test_commit_ids" in grp.columns
+            and not grp["defective_test_commit_ids"].isna().any()
+            and not grp["missed_test_commit_ids"].isna().any()
+        )
+        if has_id_cols:
+            def_union = set().union(*(_parse_commit_id_set(v) for v in grp["defective_test_commit_ids"]))
+            miss_union = set().union(*(_parse_commit_id_set(v) for v in grp["missed_test_commit_ids"])) & def_union
+            n_def_sum = len(def_union)
+            n_miss_sum = len(miss_union)
+            n_overlap_def = max(0, raw_def_sum - n_def_sum)
+        else:
+            n_def_sum = raw_def_sum
+            n_miss_sum = int(grp["n_missed_test"].sum())
+            n_overlap_def = 0
+
         pooled_cmr, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(n_miss_sum, n_def_sum)
         _, w_lo, w_hi = compute_wilson_ci_counts(n_miss_sum, n_def_sum)
         n_insuff = int((~grp["sufficient_for_nonzero_threshold"].astype(bool)).sum())
@@ -1541,17 +1797,19 @@ def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
             "n_windows_insufficient_threshold": n_insuff,
             "pooled_n_def_test": n_def_sum,
             "pooled_n_missed_test": n_miss_sum,
+            "pooled_overlap_defective_commits": n_overlap_def,
             "pooled_cmr": pooled_cmr,
-            "pooled_cmr_exact_ci_low": ex_lo,
-            "pooled_cmr_exact_ci_high": ex_hi,
-            "pooled_cmr_upper_95": up95,
-            "pooled_cmr_wilson_low": w_lo,
-            "pooled_cmr_wilson_high": w_hi,
+            "pooled_cmr_clopper_pearson_one_sided_upper_95": up95,
+            "pooled_cmr_clopper_pearson_two_sided_low": ex_lo,
+            "pooled_cmr_clopper_pearson_two_sided_high": ex_hi,
+            "pooled_cmr_wilson_two_sided_low": w_lo,
+            "pooled_cmr_wilson_two_sided_high": w_hi,
             "mean_window_cmr": float(grp["cmr"].mean()),
             "pct_tests_selected_mean": float(grp["pct_tests_selected"].mean()),
             "pct_duration_saved_mean": float(grp["pct_duration_saved"].mean()),
             "meets_conf_criteria": bool(max_conf_w >= min_conf_req),
-            "meets_test_criteria": bool(n_def_sum >= min_test_req),
+            "meets_test_criteria": _meets_test_criterion(up95, float(alpha), n_def_sum),
+            "meets_min_test_defects_for_zero_miss": bool(n_def_sum >= min_test_req),
         })
 
     return pd.DataFrame(seed_rows)
@@ -1560,7 +1818,8 @@ def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
 def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
     """Summarize pooled rolling CMR across seeds without averaging exact binomial CIs
     across seeds. Reports mean +/- std of pooled_cmr plus the worst seed's integer
-    M/N and exact Clopper-Pearson CI / U_95.
+    M/N and exact Clopper-Pearson (one-sided 95% upper, two-sided 95% CI) and Wilson
+    (two-sided 95% CI) bounds, aligned with results_rolling_pooled_per_seed.csv.
     """
     df_seed = aggregate_rolling_per_seed(rolling_df)
     if len(df_seed) == 0:
@@ -1568,9 +1827,17 @@ def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
 
     out_rows: list[dict] = []
     for (proj, method, alpha), grp in df_seed.groupby(["project", "method", "alpha"], sort=True):
-        worst_idx = grp["pooled_cmr"].idxmax()
+        worst_idx = grp.sort_values(
+            ["pooled_cmr_clopper_pearson_one_sided_upper_95", "pooled_cmr"],
+            ascending=False,
+        ).index[0]
         worst = grp.loc[worst_idx]
         std_cmr = float(grp["pooled_cmr"].std(ddof=1)) if len(grp) > 1 else 0.0
+        up95 = float(worst["pooled_cmr_clopper_pearson_one_sided_upper_95"])
+        ex_lo = float(worst["pooled_cmr_clopper_pearson_two_sided_low"])
+        ex_hi = float(worst["pooled_cmr_clopper_pearson_two_sided_high"])
+        w_lo = float(worst["pooled_cmr_wilson_two_sided_low"])
+        w_hi = float(worst["pooled_cmr_wilson_two_sided_high"])
         out_rows.append({
             "project": proj,
             "method": method,
@@ -1579,20 +1846,27 @@ def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
             "n_windows_insufficient_threshold": float(grp["n_windows_insufficient_threshold"].mean()),
             "pooled_n_def_test": int(worst["pooled_n_def_test"]),
             "pooled_n_missed_test_mean": float(grp["pooled_n_missed_test"].mean()),
+            "pooled_overlap_defective_commits_max": int(grp["pooled_overlap_defective_commits"].max()),
             "pooled_cmr_mean": float(grp["pooled_cmr"].mean()),
             "pooled_cmr_std": std_cmr,
             "worst_seed": int(worst["seed"]),
             "worst_seed_M": int(worst["pooled_n_missed_test"]),
             "worst_seed_N": int(worst["pooled_n_def_test"]),
             "worst_seed_pooled_cmr": float(worst["pooled_cmr"]),
-            "worst_seed_exact_ci_low": float(worst["pooled_cmr_exact_ci_low"]),
-            "worst_seed_exact_ci_high": float(worst["pooled_cmr_exact_ci_high"]),
-            "worst_seed_upper_95": float(worst["pooled_cmr_upper_95"]),
+            "worst_seed_clopper_pearson_one_sided_upper_95": up95,
+            "worst_seed_clopper_pearson_two_sided_low": ex_lo,
+            "worst_seed_clopper_pearson_two_sided_high": ex_hi,
+            "worst_seed_wilson_two_sided_low": w_lo,
+            "worst_seed_wilson_two_sided_high": w_hi,
+            "worst_seed_exact_ci_low": ex_lo,
+            "worst_seed_exact_ci_high": ex_hi,
+            "worst_seed_upper_95": up95,
             "mean_window_cmr": float(grp["mean_window_cmr"].mean()),
             "pct_tests_selected_mean": float(grp["pct_tests_selected_mean"].mean()),
             "pct_duration_saved_mean": float(grp["pct_duration_saved_mean"].mean()),
             "meets_conf_criteria": bool(worst["meets_conf_criteria"]),
-            "meets_test_criteria": bool(worst["meets_test_criteria"]),
+            "meets_test_criteria": bool(worst["meets_test_criteria"]) and bool(grp["meets_test_criteria"].all()),
+            "meets_min_test_defects_for_zero_miss": bool(worst["meets_min_test_defects_for_zero_miss"]),
             "protocol": "rolling_expanding_pooled",
         })
 
@@ -2057,7 +2331,10 @@ if __name__ == "__main__":
     print("\n--- Results Preview (global_conformal) ---", flush=True)
     preview_cols = [
         "project", "alpha", "cmr_mean", "worst_seed_M", "worst_seed_N",
-        "worst_seed_exact_ci_high", "worst_seed_upper_95",
+        "worst_seed_clopper_pearson_one_sided_upper_95",
+        "worst_seed_clopper_pearson_two_sided_high",
+        "worst_seed_wilson_two_sided_high",
+        "meets_test_criteria",
         "pct_tests_selected_mean", "pct_duration_saved_mean", "apfdc_mean",
     ]
     available_cols = [c for c in preview_cols if c in table.columns]
@@ -2133,7 +2410,11 @@ if __name__ == "__main__":
                     pooled_df[[
                         "project", "method", "alpha", "n_windows_ok",
                         "worst_seed_M", "worst_seed_N",
-                        "pooled_cmr_mean", "worst_seed_exact_ci_high", "worst_seed_upper_95",
+                        "pooled_cmr_mean",
+                        "worst_seed_clopper_pearson_one_sided_upper_95",
+                        "worst_seed_clopper_pearson_two_sided_high",
+                        "worst_seed_wilson_two_sided_high",
+                        "meets_test_criteria",
                     ]].to_string(index=False),
                     flush=True,
                 )

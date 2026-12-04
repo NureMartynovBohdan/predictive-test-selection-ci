@@ -198,10 +198,10 @@ def build_features(
 
         # Duration history
         if history:
-            durs = [r.duration for r in history[-20:] if r.duration > 0]
+            durs = [r.duration for r in history[-20:] if r.duration is not None and not np.isnan(r.duration) and r.duration > 0]
             duration_median_20 = float(np.median(durs)) if durs else np.nan
             duration_p90_20 = float(np.percentile(durs, 90)) if durs else np.nan
-            duration_history_known = 1
+            duration_history_known = 1 if durs else 0
         else:
             duration_median_20 = np.nan
             duration_p90_20 = np.nan

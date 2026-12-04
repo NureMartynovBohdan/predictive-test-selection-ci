@@ -82,20 +82,22 @@
 | `confirmed_new_fail` | `1` | Тест стабільно падає зараз, на батьку підтверджено `pass` |
 | `no_new_fail` | `0` | Тест стабільно проходить зараз (нових регресій немає) |
 | `already_failing` | `0` | Тест падав і на батьку, і зараз — не нове падіння |
-| `ambiguous_current` | `None` | Змішані результати (`pass` і `fail`) на поточному SHA без підтвердженого `fail -> pass` |
-| `confirmed_flaky` | `0` | Підтверджений flaky (`fail -> pass` за `job_order`, `flaky=True`) |
+| `ambiguous_current` | `None` | Змішані результати (`pass` і `fail`) на поточному SHA без переходу `fail -> pass` |
+| `ambiguous_current_unknown_env` | `None` | Перехід `fail -> pass` на поточному SHA за відсутності метаданих середовища (напр., у RTPTorrent) — не можна вважати підтвердженим flaky |
+| `ambiguous_current_diff_env` | `None` | Перехід `fail -> pass` на поточному SHA між різними підтвердженими середовищами |
+| `confirmed_flaky` | `0` | Підтверджений flaky (`fail -> pass` за `job_order` в однакових підтверджених умовах, `flaky=True`) |
 | `current_skipped` | `None` | Усі методи тестового класу пропущено (`all_skipped`: `count==0` або `skipped>=count` без `failures/errors`) |
 | `parent_skipped` | `None` | Поточне падіння за `all_skipped` на батьку |
 | `parent_mixed` | `None` | Поточний результат за неоднозначного (`mixed`) статусу батька |
 | `unknown_parent` | `None` | Поточне падіння за невідомого статусу батька (`pass` за невідомого батька отримує `0`) |
 | `unobserved_candidate` | `None` | Кандидат із дотестового інвентарю відсутній у логах CI для цього SHA |
 
-> **Правило виключення та обліку кандидатів:** записи з `label = None` (включно з `unobserved_candidate`, `unknown_parent`, `parent_skipped`, `current_skipped`, `ambiguous_current`) виключаються **лише** з навчання LightGBM (`train_df`), калібрування ймовірностей (`prob_calib_df`), ML-метрик та знаменника CMR, але **залишаються** серед кандидатів у `ConfCalib` і `Test` для розрахунку $R(j)$, відбору, підрахунку бюджету та `pct_selected_unknown_duration`. Додатково на межах фаз `Train / ProbCalib / ConfCalib` застосовується часова відсічка `label_as_of_job`. Натомість тести з фактичного CI ground truth поза `get_candidate_tests()` (`in_candidate_inventory == False`) отримують примусовий прогноз `0.0` і не можуть бути обрані, але **враховуються в повному ground truth при конформному калібруванні та обчисленні CMR**.
+> **Правило виключення та обліку кандидатів:** записи з `label = None` (включно з `unobserved_candidate`, `unknown_parent`, `parent_skipped`, `current_skipped`, `ambiguous_current*`) виключаються **лише** з навчання LightGBM (`train_df`), калібрування ймовірностей (`prob_calib_df`), ML-метрик та знаменника CMR, але **залишаються** серед кандидатів у `ConfCalib` і `Test` для розрахунку $R(j)$, відбору, підрахунку бюджету (`actual_duration_total`, `attempt_count`) та `pct_selected_unknown_duration` (без підміни `NaN` нулем). Додатково на межах фаз `Train / ProbCalib / ConfCalib` застосовується часова відсічка `label_as_of_job`. Натомість тести з фактичного CI ground truth поза `get_candidate_tests()` (`in_candidate_inventory == False`) отримують примусовий прогноз `0.0` і не можуть бути обрані, але **враховуються в повному ground truth при конформному калібруванні та обчисленні CMR**.
 
 Для аналізу чутливості також підтримуються бінарні політики `--policy strict_all_fail` та `--policy any_fail`.
 
 ### Неоднозначні результати, збої та інфраструктурні обмеження RTPTorrent
-- Поле `ambiguous_outcome_same_sha` (зі зворотним аліасом `mixed_outcomes_same_sha`) фіксує ситуацію, коли один і той самий тест мав одночасно і `pass`, і `fail` у межах одного SHA. Такі випадки отримують `label = None` (`ambiguous_current`) і виключаються зі строгого навчання та оцінки CMR. Оскільки RTPTorrent не містить метаданих середовища виконання чи причин інфраструктурних збоїв, ця ознака трактується як сигнал неоднозначності результату на SHA, а не доказ істинної нестабільності (flaky).
+- Поле `ambiguous_outcome_same_sha` (зі зворотним аліасом `mixed_outcomes_same_sha`) фіксує ситуацію, коли один і той самий тест мав одночасно і `pass`, і `fail` у межах одного SHA. Підтверджений `confirmed_flaky` (`label = 0`, `flaky = True`) присвоюється **лише** за наявності підтверджених однакових умов запуску (`environment_id`). Оскільки в усіх 4 проєктах RTPTorrent відсутні метадані ОС/JDK/конфігурації на рівні запусків, змішані результати в реальному датасеті отримують `label = None` (`ambiguous_current*`) і виключаються з бінарного навчання та CMR. Фактичні повторні спроби враховуються окремо через `actual_duration_total` та `attempt_count`.
 - Датасет містить лише сирі лічильники JUnit `failures` та `errors` (без текстів винятків чи логів збірки), тому не дозволяє достовірно відокремити регресії коду від build/infrastructure збоїв. За повним аудитом 20 проєктів (`outputs/dataset_audit.csv`), частка проблемних прогонів із `errors > 0` коливається від `0.0%` (`facebook@buck`) і `19.0%` (`graylog2-server`) до `95.3%` (`deeplearning4j`) і `99.7%` (`wicket-bootstrap`). Замість штучної евристики обидва типи трактуються однаково в межах суворої політики `confirmed_new_fail`.
 
 ### Відбір проєктів (за результатами `outputs/dataset_audit.csv`)
@@ -167,7 +169,7 @@
 
 | Метрика | Опис |
 |---|---|
-| **CMR** | Change Miss Rate — частка дефектних комітів, де жоден обраний тест не впав. Для малого числа дефектів обов'язково наводяться **точний біноміальний ДИ Клоппера–Пирсона** (`cmr_exact_ci_low/high`), **одностороння 95% верхня межа** `cmr_upper_95` (при 0 пропусках $1 - 0.05^{1/n}$), ДИ Вілсона та block bootstrap CI |
+| **CMR** | Change Miss Rate — частка дефектних комітів, де жоден обраний тест не впав. Для малого числа дефектів окремо й без змішування наводяться **одностороння 95% верхня межа Клоппера–Пирсона** (`*_clopper_pearson_one_sided_upper_95`), **двосторонній 95% ДИ Клоппера–Пирсона** (`*_clopper_pearson_two_sided_{low,high}`), **двосторонній 95% ДИ Вілсона** (`*_wilson_two_sided_{low,high}`) та block bootstrap CI; статистичний критерій `meets_test_criteria` виконується лише за `N > 0` та $U_{95} < \alpha$ |
 | **TTFF (`mean`, `median`, `p90`)** | Time-To-First-Failure (`ttff`, `ttff_median`, `ttff_p90`) — модельний послідовний час до першого виявленого падіння у секундах (без моделювання паралельних воркерів) |
 | **Conditional APFDc** (`conditional_apfdc` / `apfdc`) | $1 - \sum(C_i - t_i/2) / (m \cdot T)$ — cost-cognizant APFD **по вибраній підмножині тестів** на виявлених дефектних комітах ($T$ = тривалість обраних тестів, без кліпування `[0, 1]`) |
 | **PR-AUC / PR-AUC Baseline** (`cand`) | Площа під PR-кривою та її базовий рівень, обчислені **строго на кандидатах** `in_candidate_inventory == True` |
@@ -175,7 +177,7 @@
 | **Budget & Savings** | `% Tests Selected` і `% Duration Saved` по кожному проєкту окремо, а також макро-середнє та **зважене за сумарною тривалістю CI** у `savings_summary.csv` |
 | **Розбір причин пропусків** (`miss_analysis.csv`) | Декомпозиція кожного пропущеного дефектного коміту: `missing_from_inventory`, `empty_prefix`, `no_prior_history_low_score`, `score_below_cutoff` |
 
-> **Важливо:** **TTFF** та **Conditional APFDc** є **умовними** метриками — вони обчислюються виключно на **виявлених** дефектних комітах. Їх **завжди** слід інтерпретувати разом із **CMR** (`cmr_exact_ci_high` / `cmr_upper_95`) та бюджетом (`% Duration Saved`).
+> **Важливо:** **TTFF** та **Conditional APFDc** є **умовними** метриками — вони обчислюються виключно на **виявлених** дефектних комітах. Їх **завжди** слід інтерпретувати разом із **CMR** (`*_clopper_pearson_one_sided_upper_95` / `*_clopper_pearson_two_sided_high`) та бюджетом (`% Duration Saved`). Якщо в парі хоча б одна спроба має невідому тривалість, `actual_duration_total = NaN` (`duration_total_status = "partial_unknown"`), а часткова сума не видається за повну вартість.
 
 ---
 
@@ -283,10 +285,10 @@ python src/run_experiment.py --rolling
 
 Результати автоматично зберігаються в унікальну папку `outputs/runs/<timestamp>_<tag>_seeds<N>/`:
 - `results_raw.csv` — один рядок на `(project, seed, alpha, method)` (`protocol="holdout_50_15_15_20"`)
-- `results_table.csv` — `mean ± std` агреговані по `(project, method, alpha)`, включно з `conditional_apfdc`, `ttff_median/p90`, `pr_auc_baseline_test`, `brier_*`, `bss_*`, `cmr_exact_ci_*`, `cmr_upper_95`, `cmr_ci_*`, `cmr_boot_ci_*`
-- `results_rolling.csv` — результати по ковзних вікнах (`--rolling`): логує виконані вікна (`status="ok"`) і пропущені (`status="skipped"`, `skip_reason`), включно з `n_missed_test` і `sufficient_for_nonzero_threshold`
-- `results_rolling_pooled_per_seed.csv` — точні біноміальні ДИ Клоппера–Пирсона та $U_{95}$ на цілочисельних `M/N` окремо для кожного seed (з критеріями достатності `ConfCalib ≥ 19/9/4` і `Test ≥ 59/29/14` для α = 5%/10%/20%)
-- `results_rolling_pooled.csv` — зведений підсумок по seed (`pooled_cmr_mean ± std`, `worst_seed` із його цілими `M/N` та точним ДИ)
+- `results_table.csv` — `mean ± std` агреговані по `(project, method, alpha)`, включно з `conditional_apfdc`, `ttff_median/p90`, `pr_auc_baseline_test`, `brier_*`, `bss_*`, `worst_seed_clopper_pearson_one_sided_upper_95`, `worst_seed_clopper_pearson_two_sided_{low,high}`, `worst_seed_wilson_two_sided_{low,high}`, `meets_test_criteria` та `cmr_boot_ci_*`
+- `results_rolling.csv` — результати по ковзних вікнах (`--rolling`): логує виконані вікна (`status="ok"`) і пропущені (`status="skipped"`, `skip_reason`), включно з `n_missed_test`, ідентифікаторами дефектних комітів (`defective_test_commit_ids` / `missed_test_commit_ids`), рознесеними CI-межами та `sufficient_for_nonzero_threshold`
+- `results_rolling_pooled_per_seed.csv` — дедупліковані (перевірені на відсутність перетину через `pooled_overlap_defective_commits`) цілочисельні `M/N` окремо для кожного seed з трьома чітко розділеними межами (`pooled_cmr_clopper_pearson_one_sided_upper_95`, `pooled_cmr_clopper_pearson_two_sided_{low,high}`, `pooled_cmr_wilson_two_sided_{low,high}`), критерієм `meets_test_criteria` ($U_{95} < \alpha$) та `meets_min_test_defects_for_zero_miss` (`Test ≥ 59/29/19/14` для α = 5%/10%/15%/20%)
+- `results_rolling_pooled.csv` — зведений підсумок по seed (`pooled_cmr_mean ± std`, `worst_seed` із його цілими `M/N` та синхронізованими межами `worst_seed_clopper_pearson_one_sided_upper_95`, `worst_seed_clopper_pearson_two_sided_{low,high}`, `worst_seed_wilson_two_sided_{low,high}`, `meets_test_criteria`)
 - `calibration_summary.csv` — порівняння калібрування (Raw, Isotonic, Platt/Sigmoid, Baseline + BSS) строго на кандидатах
 - `savings_summary.csv` — економія по кожному проєкту окремо, макро-середнє та зважений за тривалістю CI підсумок
 - `miss_analysis.csv` — покомітний розбір причин кожного пропуску (`global_conformal`, `residual_risk`)

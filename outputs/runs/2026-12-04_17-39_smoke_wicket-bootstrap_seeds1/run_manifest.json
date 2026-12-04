@@ -1,21 +1,15 @@
 {
-  "run_id": "2026-12-01_22-15_all4_seeds5",
-  "timestamp": "2026-12-02T08:18:45",
-  "git_commit": "e9553ce",
-  "config_hash": "c3cbafd308cb",
+  "run_id": "2026-12-04_17-39_smoke_wicket-bootstrap_seeds1",
+  "timestamp": "2026-12-04T17:41:38",
+  "git_commit": "85a9986",
+  "config_hash": "1261f9a2eecb",
   "dataset_root": "C:\\Users\\Bogdan\\Desktop\\\u0412\u0423\u0417\\data maga\\Code\\rtp-torrent",
   "completed_projects": [
-    "SonarSource@sonarqube",
-    "apache@sling",
-    "deeplearning4j@deeplearning4j",
     "l0rdn1kk0n@wicket-bootstrap"
   ],
   "config": {
     "projects": [
-      "apache@sling",
-      "l0rdn1kk0n@wicket-bootstrap",
-      "SonarSource@sonarqube",
-      "deeplearning4j@deeplearning4j"
+      "l0rdn1kk0n@wicket-bootstrap"
     ],
     "alphas": [
       0.05,
@@ -23,7 +17,7 @@
       0.15,
       0.2
     ],
-    "seeds": 5,
+    "seeds": 1,
     "policy": "confirmed_new_fail",
     "calibration_method": "auto",
     "include_fallback_parents": false,
