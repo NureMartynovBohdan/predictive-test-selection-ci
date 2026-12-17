@@ -1,0 +1,31 @@
+{
+  "py_sha256": {
+    "src/audit_dataset.py": "15b3b67ec27615e8b54d320e5de0b9a76e5db6d88eacf2d180df334edada372e",
+    "src/conformal.py": "58d2ecca1750a024a6cb2b707a47a04fd9c169df1834911cfc5c025021c6d6e4",
+    "src/evaluate.py": "b5360720b3ac832ef1cbe58e1d3834a4f77ca11a38c9cf614d61d93561e9e55b",
+    "src/features.py": "e683cc81624b83783fd0015b267a40ebbe0bc0a17a05f9134ce0114996f5b4c1",
+    "src/models.py": "1024ae6a3f63bc171e52e15ff5a2cf0d8e73ee55f5702fdf316b8674d691de7b",
+    "src/run_experiment.py": "c4aad67e9e0931f438bcd3e5199913ce1c102c12c87345c49ddb9e257b19cc1e",
+    "src/simulator.py": "70a99b9c161bb888614b4a171e6aa7ea55a4917644153a9a82f38e5b739c0035",
+    "src/stage2_reconciliation.py": "c3e2e2499123688842cd716a345a821c8ee5acfb9edc8a0fac0030f9a5a0cfc1",
+    "src/stage3_2_deliverables.py": "e902dd54c00e3ce5ebdfd651521fda9baf03e3e732e9b40c5ce1ac0aa6ff5c77",
+    "src/stage3_inventory_audit.py": "630257a484ae43b7a5e074c53ce093eb14c7e0a19ca81a479b76a1f275e41582",
+    "src/static_inventory.py": "6fc60fb8c0a705b40cf5b67e9290c3827350f74fc21016848cff73e8787c6182",
+    "tests/test_all.py": "5522b4bf52e381d8e9a50f86c05c2c2d753ff5e3397193ab981d698b4317ac25"
+  },
+  "checkpoint_done_flags": {
+    "outputs/runs/stage4_full_experiment/checkpoints/deeplearning4j__deeplearning4j/seed_0_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/deeplearning4j__deeplearning4j/seed_1_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/deeplearning4j__deeplearning4j/seed_2_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/deeplearning4j__deeplearning4j/seed_3_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/deeplearning4j__deeplearning4j/seed_4_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/l0rdn1kk0n__wicket-bootstrap/seed_0_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/l0rdn1kk0n__wicket-bootstrap/seed_1_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/l0rdn1kk0n__wicket-bootstrap/seed_2_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/l0rdn1kk0n__wicket-bootstrap/seed_3_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/l0rdn1kk0n__wicket-bootstrap/seed_4_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/SonarSource__sonarqube/seed_0_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/SonarSource__sonarqube/seed_1_done.flag": 24,
+    "outputs/runs/stage4_full_experiment/checkpoints/SonarSource__sonarqube/seed_2_done.flag": 24
+  }
+}

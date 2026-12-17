@@ -1,0 +1,59 @@
+{
+  "project": "deeplearning4j@deeplearning4j",
+  "load_seconds": 14.5,
+  "whole_df_label_status_pairs": {
+    "unobserved_candidate": 37436,
+    "no_new_fail": 12441,
+    "current_skipped": 714,
+    "already_failing": 522,
+    "unknown_parent": 289,
+    "confirmed_new_fail": 53,
+    "ambiguous_current_unknown_env": 2
+  },
+  "phases": {
+    "ConfCalib": {
+      "n_commits": 139,
+      "n_pairs": 13173,
+      "defective_commits_total": 7,
+      "defective_applicable": 0,
+      "defective_inapplicable": 7,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 2,
+      "commits_applicable": 0,
+      "commits_inapplicable": 927,
+      "n_indeterminate_commits": 19,
+      "label_status_pairs": {
+        "unobserved_candidate": 11747,
+        "no_new_fail": 1238,
+        "current_skipped": 143,
+        "unknown_parent": 33,
+        "confirmed_new_fail": 8,
+        "already_failing": 4
+      },
+      "n_pairs_ambiguous_all": 0,
+      "n_pairs_confirmed_flaky": 0
+    },
+    "Test": {
+      "n_commits": 186,
+      "n_pairs": 18742,
+      "defective_commits_total": 7,
+      "defective_applicable": 0,
+      "defective_inapplicable": 7,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 3,
+      "commits_applicable": 0,
+      "commits_inapplicable": 927,
+      "n_indeterminate_commits": 19,
+      "label_status_pairs": {
+        "unobserved_candidate": 16940,
+        "no_new_fail": 1571,
+        "already_failing": 117,
+        "current_skipped": 77,
+        "unknown_parent": 27,
+        "confirmed_new_fail": 10
+      },
+      "n_pairs_ambiguous_all": 0,
+      "n_pairs_confirmed_flaky": 0
+    }
+  }
+}

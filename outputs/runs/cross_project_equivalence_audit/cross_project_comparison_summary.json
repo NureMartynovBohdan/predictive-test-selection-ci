@@ -1,0 +1,166 @@
+{
+  "projects": [
+    {
+      "project": "l0rdn1kk0n@wicket-bootstrap",
+      "seed": 0,
+      "orig_holdout_s": 8653.66,
+      "orig_rolling_s": 6445.55,
+      "orig_total_s": 15099.32,
+      "opt_holdout_s": 29.31,
+      "opt_rolling_s": 10.52,
+      "opt_total_s": 39.83,
+      "speedup_x": 379.09,
+      "holdout": {
+        "rows": 64,
+        "cols": 138,
+        "max_float_diff": 2.220446049250313e-16,
+        "non_exact_cells": [
+          {
+            "col": "apfdc",
+            "max_diff": 2.220446049250313e-16,
+            "sample_key": {
+              "alpha": 0.15,
+              "method": "residual_risk_cost_aware"
+            },
+            "v1": 0.6860195942872023,
+            "v2": 0.6860195942872025
+          },
+          {
+            "col": "conditional_apfdc",
+            "max_diff": 2.220446049250313e-16,
+            "sample_key": {
+              "alpha": 0.15,
+              "method": "residual_risk_cost_aware"
+            },
+            "v1": 0.6860195942872023,
+            "v2": 0.6860195942872025
+          }
+        ],
+        "diffs": []
+      },
+      "rolling": {
+        "rows": 24,
+        "cols": 77,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "miss": {
+        "rows": 2,
+        "cols": 19,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "diag_bit_exact": true,
+      "diag_max_diff": 0.0,
+      "diag_rows": 5578
+    },
+    {
+      "project": "deeplearning4j@deeplearning4j",
+      "seed": 0,
+      "orig_holdout_s": 1669.51,
+      "orig_rolling_s": 574.41,
+      "orig_total_s": 2244.02,
+      "opt_holdout_s": 12.1,
+      "opt_rolling_s": 10.26,
+      "opt_total_s": 22.35,
+      "speedup_x": 100.4,
+      "holdout": {
+        "rows": 64,
+        "cols": 138,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "rolling": {
+        "rows": 24,
+        "cols": 77,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "miss": {
+        "rows": 8,
+        "cols": 19,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "diag_bit_exact": true,
+      "diag_max_diff": 0.0,
+      "diag_rows": 1103
+    },
+    {
+      "project": "SonarSource@sonarqube",
+      "seed": 1,
+      "orig_holdout_s": 11120.7,
+      "orig_rolling_s": 3140.58,
+      "orig_total_s": 14261.75,
+      "opt_holdout_s": 238.45,
+      "opt_rolling_s": 172.51,
+      "opt_total_s": 410.96,
+      "speedup_x": 34.7,
+      "holdout": {
+        "rows": 64,
+        "cols": 138,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "rolling": {
+        "rows": 24,
+        "cols": 77,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "miss": {
+        "rows": 6,
+        "cols": 19,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "diag_bit_exact": true,
+      "diag_max_diff": 0.0,
+      "diag_rows": 642636
+    },
+    {
+      "project": "apache@sling",
+      "seed": 0,
+      "orig_holdout_s": 66924.25,
+      "orig_rolling_s": 21723.26,
+      "orig_total_s": 88647.5,
+      "opt_holdout_s": 470.32,
+      "opt_rolling_s": 501.57,
+      "opt_total_s": 971.89,
+      "speedup_x": 91.21,
+      "holdout": {
+        "rows": 64,
+        "cols": 138,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "rolling": {
+        "rows": 24,
+        "cols": 77,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "miss": {
+        "rows": 448,
+        "cols": 19,
+        "max_float_diff": 0.0,
+        "non_exact_cells": [],
+        "diffs": []
+      },
+      "diag_bit_exact": true,
+      "diag_max_diff": 0.0,
+      "diag_rows": 189324
+    }
+  ],
+  "orig_sha256_mismatches": []
+}

@@ -1,0 +1,67 @@
+{
+  "all_passed": false,
+  "n_checks": 12,
+  "n_passed": 11,
+  "checks": [
+    {
+      "check_id": "V0_all_20_checkpoints_present",
+      "passed": true,
+      "detail": "completed=20/20 missing=0; per_project={'apache@sling': [0, 1, 2, 3, 4], 'l0rdn1kk0n@wicket-bootstrap': [0, 1, 2, 3, 4], 'SonarSource@sonarqube': [0, 1, 2, 3, 4], 'deeplearning4j@deeplearning4j': [0, 1, 2, 3, 4]}"
+    },
+    {
+      "check_id": "V1_completed_seeds",
+      "passed": true,
+      "detail": "raw_rows=1280, roll_rows=480; apache@sling:raw=[0, 1, 2, 3, 4],roll=[0, 1, 2, 3, 4]; l0rdn1kk0n@wicket-bootstrap:raw=[0, 1, 2, 3, 4],roll=[0, 1, 2, 3, 4]; SonarSource@sonarqube:raw=[0, 1, 2, 3, 4],roll=[0, 1, 2, 3, 4]; deeplearning4j@deeplearning4j:raw=[0, 1, 2, 3, 4],roll=[0, 1, 2, 3, 4]"
+    },
+    {
+      "check_id": "V2_phase_commit_identities",
+      "passed": true,
+      "detail": "phase_rows=64"
+    },
+    {
+      "check_id": "V3_zero_duplicates",
+      "passed": true,
+      "detail": "dup_raw=0, dup_roll=0"
+    },
+    {
+      "check_id": "V4_no_nan_to_zero_coercion",
+      "passed": true,
+      "detail": "unav_raw=150 (ok=True), unav_roll=150 (ok=True), dur_partial=0 (exact_nan=True), tab_nan_ok=True"
+    },
+    {
+      "check_id": "V5_threshold_availability_finiteness",
+      "passed": true,
+      "detail": "av_g=165, av_r=110, unav_raw=150"
+    },
+    {
+      "check_id": "V6_cmr_denominators_and_worstcase",
+      "passed": true,
+      "detail": "checked=1130, cmr_match=True, wc_ge_ok=True"
+    },
+    {
+      "check_id": "V7_ordering_identical_sets",
+      "passed": true,
+      "detail": "checked_groups=80"
+    },
+    {
+      "check_id": "V8_no_guarantee_scope_mixing",
+      "passed": true,
+      "detail": "mixed_rows=128"
+    },
+    {
+      "check_id": "V9_immutability_and_git_clean",
+      "passed": false,
+      "detail": "src_hashes_ok=True bad=[]; diff_ok=False; diff_check_rc=0; hist_ok=True bad=[]"
+    },
+    {
+      "check_id": "V10_claim_paired_with_conformal_guarantee_type",
+      "passed": true,
+      "detail": "claimed_rows=0, claimed_but_not_conformal_marginal=0 methods=[]"
+    },
+    {
+      "check_id": "V11_no_original_Code_mixing",
+      "passed": true,
+      "detail": "contaminated=[]"
+    }
+  ]
+}

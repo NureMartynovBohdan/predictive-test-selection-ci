@@ -1,0 +1,16 @@
+{
+  "project": "deeplearning4j@deeplearning4j",
+  "seed": 3,
+  "completed_utc": "2026-12-16T15:45:46Z",
+  "holdout_seconds": 16.58,
+  "rolling_seconds": 14.39,
+  "total_seconds": 31.03,
+  "n_holdout_rows": 64,
+  "n_rolling_rows": 24,
+  "n_miss_rows": 8,
+  "selected_calibrator": "isotonic",
+  "bss_iso": -0.007344173068303705,
+  "bss_sigmoid": -0.004278606554129372,
+  "code_root": "C:\\Users\\Bogdan\\Desktop\\\u0412\u0423\u0417\\data maga\\Code_opt",
+  "sha256_manifest_verified": true
+}

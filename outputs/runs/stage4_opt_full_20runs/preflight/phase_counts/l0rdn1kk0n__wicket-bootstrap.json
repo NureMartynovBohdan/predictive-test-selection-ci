@@ -1,0 +1,66 @@
+{
+  "project": "l0rdn1kk0n@wicket-bootstrap",
+  "load_seconds": 15.4,
+  "whole_df_label_status_pairs": {
+    "no_new_fail": 21813,
+    "unobserved_candidate": 2707,
+    "already_failing": 2589,
+    "confirmed_new_fail": 1765,
+    "unknown_parent": 1028,
+    "current_skipped": 457,
+    "ambiguous_current": 176,
+    "parent_mixed": 174,
+    "ambiguous_current_unknown_env": 172
+  },
+  "phases": {
+    "ConfCalib": {
+      "n_commits": 95,
+      "n_pairs": 5234,
+      "defective_commits_total": 17,
+      "defective_applicable": 0,
+      "defective_inapplicable": 17,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 0,
+      "commits_applicable": 0,
+      "commits_inapplicable": 655,
+      "n_indeterminate_commits": 17,
+      "label_status_pairs": {
+        "no_new_fail": 2539,
+        "unobserved_candidate": 886,
+        "already_failing": 845,
+        "confirmed_new_fail": 492,
+        "unknown_parent": 380,
+        "current_skipped": 34,
+        "ambiguous_current_unknown_env": 29,
+        "parent_mixed": 29
+      },
+      "n_pairs_ambiguous_all": 29,
+      "n_pairs_confirmed_flaky": 0
+    },
+    "Test": {
+      "n_commits": 121,
+      "n_pairs": 7076,
+      "defective_commits_total": 10,
+      "defective_applicable": 0,
+      "defective_inapplicable": 10,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 0,
+      "commits_applicable": 0,
+      "commits_inapplicable": 655,
+      "n_indeterminate_commits": 17,
+      "label_status_pairs": {
+        "no_new_fail": 4303,
+        "already_failing": 985,
+        "unobserved_candidate": 969,
+        "unknown_parent": 349,
+        "confirmed_new_fail": 290,
+        "current_skipped": 64,
+        "ambiguous_current": 58,
+        "ambiguous_current_unknown_env": 29,
+        "parent_mixed": 29
+      },
+      "n_pairs_ambiguous_all": 87,
+      "n_pairs_confirmed_flaky": 0
+    }
+  }
+}

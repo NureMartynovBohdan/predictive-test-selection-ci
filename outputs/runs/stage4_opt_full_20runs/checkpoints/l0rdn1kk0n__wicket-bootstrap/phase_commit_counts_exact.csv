@@ -1,0 +1,17 @@
+project,protocol,window,phase,n_total_commits,n_applicable_commits,n_inapplicable_commits,n_resolved_full_commits,n_resolved_partial_commits,n_unresolved_commits,n_missing_tree_commits,n_defective_all_commits,n_defective_applicable_commits,n_defective_full_ci_commits,n_defective_partial_commits,n_defective_unresolved_commits,n_defective_missing_tree_commits,n_pairs_total,n_pairs_candidate,n_pairs_non_candidate,n_pos_pairs_total,n_pos_pairs_candidate,n_pos_pairs_non_candidate
+l0rdn1kk0n@wicket-bootstrap,holdout_50_15_15_20,-1,Train,341,341,0,341,0,0,0,20,20,20,0,0,0,13573,13573,0,429,429,0
+l0rdn1kk0n@wicket-bootstrap,holdout_50_15_15_20,-1,ProbCalib,98,98,0,98,0,0,0,20,20,20,0,0,0,4998,4998,0,554,554,0
+l0rdn1kk0n@wicket-bootstrap,holdout_50_15_15_20,-1,ConfCalib,95,94,1,94,0,0,1,17,17,17,0,0,0,5234,5193,41,492,492,0
+l0rdn1kk0n@wicket-bootstrap,holdout_50_15_15_20,-1,Test,121,121,0,121,0,0,0,10,10,10,0,0,0,7076,7076,0,290,290,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,0,Train,166,166,0,166,0,0,0,3,3,3,0,0,0,5540,5540,0,4,4,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,0,ProbCalib,103,103,0,103,0,0,0,5,5,5,0,0,0,4536,4536,0,113,113,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,0,ConfCalib,107,107,0,107,0,0,0,20,20,20,0,0,0,5212,5212,0,544,544,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,0,Test,96,96,0,96,0,0,0,17,17,17,0,0,0,5065,5065,0,467,467,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,1,Train,269,269,0,269,0,0,0,8,8,8,0,0,0,10076,10076,0,117,117,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,1,ProbCalib,107,107,0,107,0,0,0,20,20,20,0,0,0,5212,5212,0,544,544,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,1,ConfCalib,96,96,0,96,0,0,0,17,17,17,0,0,0,5065,5065,0,467,467,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,1,Test,93,92,1,92,0,0,1,17,17,17,0,0,0,5250,5209,41,492,492,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,2,Train,376,376,0,376,0,0,0,28,28,28,0,0,0,15288,15288,0,661,661,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,2,ProbCalib,96,96,0,96,0,0,0,17,17,17,0,0,0,5065,5065,0,467,467,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,2,ConfCalib,93,92,1,92,0,0,1,17,17,17,0,0,0,5250,5209,41,492,492,0
+l0rdn1kk0n@wicket-bootstrap,rolling_expanding,2,Test,90,90,0,90,0,0,0,5,5,5,0,0,0,5278,5278,0,145,145,0

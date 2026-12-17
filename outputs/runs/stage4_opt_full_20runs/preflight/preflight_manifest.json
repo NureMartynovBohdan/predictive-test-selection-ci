@@ -1,0 +1,28 @@
+{
+  "git_head": "eb91080cedefeb2862ba26d36911d0ed68dc43a9",
+  "diff_head_sha256": "4fe454799fad8a846d820628f47bf9955e8ae2a1df654c570d4fcad681e4341c",
+  "diff_check_returncode": 0,
+  "source_file_sha256": {
+    "src/audit_dataset.py": "15b3b67ec27615e8b54d320e5de0b9a76e5db6d88eacf2d180df334edada372e",
+    "src/conformal.py": "9459595b0723e43f8b52b8f9b7fba2270464b0c1bbeeeea7e3c72f0c77eb0c11",
+    "src/evaluate.py": "ad18591f52b213cc78459f1d59d54912c52b80c481311ffa4b0bbab00a5e9d08",
+    "src/features.py": "e683cc81624b83783fd0015b267a40ebbe0bc0a17a05f9134ce0114996f5b4c1",
+    "src/models.py": "1024ae6a3f63bc171e52e15ff5a2cf0d8e73ee55f5702fdf316b8674d691de7b",
+    "src/run_experiment.py": "70d75712b6fb55a866234b5b8275cdd7280f780ba28e652843f138a6f49d57bb",
+    "src/simulator.py": "70a99b9c161bb888614b4a171e6aa7ea55a4917644153a9a82f38e5b739c0035",
+    "src/stage2_reconciliation.py": "c3e2e2499123688842cd716a345a821c8ee5acfb9edc8a0fac0030f9a5a0cfc1",
+    "src/stage3_2_deliverables.py": "e902dd54c00e3ce5ebdfd651521fda9baf03e3e732e9b40c5ce1ac0aa6ff5c77",
+    "src/stage3_inventory_audit.py": "630257a484ae43b7a5e074c53ce093eb14c7e0a19ca81a479b76a1f275e41582",
+    "src/static_inventory.py": "6fc60fb8c0a705b40cf5b67e9290c3827350f74fc21016848cff73e8787c6182",
+    "tests/test_all.py": "5522b4bf52e381d8e9a50f86c05c2c2d753ff5e3397193ab981d698b4317ac25"
+  },
+  "tools_sha256": {
+    "outputs/runs/stage4_opt_full_20runs/preflight/tools/count_phases.py": "0b368bec8427910e1554b80c5fb4c36110a244a4d8db36b5ef2f63b5cf064ec7",
+    "outputs/runs/stage4_opt_full_20runs/preflight/tools/make_preflight.py": "87446e5d46c094ceb5887461cba7e42bca7d236699fa91cf75a2d4f3445d743b",
+    "outputs/runs/stage4_opt_full_20runs/preflight/tools/make_tools.py": "9678ce6a1370fe46ce40f00f4b94d2e9ac86101e8b2cb506bfb27f954191982b",
+    "outputs/runs/stage4_opt_full_20runs/preflight/tools/postprocess_opt.py": "4f58f1f8de7a162f90360370c3cd5b1c41d428a96ece34e958c34be8bd8056ae",
+    "outputs/runs/stage4_opt_full_20runs/preflight/tools/run_all_20_failfast.py": "fc414401c2e109983334e864bda603b9cb1fa8c30e473a91231b502fbafa0d9c",
+    "outputs/runs/stage4_opt_full_20runs/preflight/tools/runner_opt.py": "7095c7258ad84dfa5b0f7b4ed0e78d36189d2ef4a89c61ecd031ccae69c9dce3",
+    "outputs/runs/stage4_opt_full_20runs/preflight/tools/verify_opt.py": "50f89981911e8d842adfb6cfa4e81856ece0b967219a3b339c25b4ec2c87422e"
+  }
+}

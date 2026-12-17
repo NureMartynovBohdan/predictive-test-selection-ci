@@ -1,0 +1,17 @@
+project,protocol,window,phase,n_total_commits,n_applicable_commits,n_inapplicable_commits,n_resolved_full_commits,n_resolved_partial_commits,n_unresolved_commits,n_missing_tree_commits,n_defective_all_commits,n_defective_applicable_commits,n_defective_full_ci_commits,n_defective_partial_commits,n_defective_unresolved_commits,n_defective_missing_tree_commits,n_pairs_total,n_pairs_candidate,n_pairs_non_candidate,n_pos_pairs_total,n_pos_pairs_candidate,n_pos_pairs_non_candidate
+SonarSource@sonarqube,holdout_50_15_15_20,-1,Train,1125,1125,0,0,1125,0,0,36,36,0,36,0,0,1441293,1440452,841,164,160,4
+SonarSource@sonarqube,holdout_50_15_15_20,-1,ProbCalib,324,324,0,0,324,0,0,6,6,0,6,0,0,478776,478130,646,7,7,0
+SonarSource@sonarqube,holdout_50_15_15_20,-1,ConfCalib,316,316,0,0,316,0,0,12,12,0,12,0,0,492795,491605,1190,12,12,0
+SonarSource@sonarqube,holdout_50_15_15_20,-1,Test,416,416,0,0,416,0,0,8,8,0,8,0,0,677072,676733,339,11,11,0
+SonarSource@sonarqube,rolling_expanding,0,Train,566,566,0,0,566,0,0,13,13,0,13,0,0,697019,696958,61,78,78,0
+SonarSource@sonarqube,rolling_expanding,0,ProbCalib,329,329,0,0,329,0,0,16,16,0,16,0,0,423984,423648,336,21,17,4
+SonarSource@sonarqube,rolling_expanding,0,ConfCalib,347,347,0,0,347,0,0,8,8,0,8,0,0,488711,488047,664,66,66,0
+SonarSource@sonarqube,rolling_expanding,0,Test,314,314,0,0,314,0,0,13,13,0,13,0,0,474866,474155,711,14,14,0
+SonarSource@sonarqube,rolling_expanding,1,Train,895,895,0,0,895,0,0,29,29,0,29,0,0,1121003,1120606,397,99,95,4
+SonarSource@sonarqube,rolling_expanding,1,ProbCalib,347,347,0,0,347,0,0,8,8,0,8,0,0,488711,488047,664,66,66,0
+SonarSource@sonarqube,rolling_expanding,1,ConfCalib,314,314,0,0,314,0,0,13,13,0,13,0,0,474866,474155,711,14,14,0
+SonarSource@sonarqube,rolling_expanding,1,Test,317,317,0,0,317,0,0,7,7,0,7,0,0,501695,500683,1012,7,7,0
+SonarSource@sonarqube,rolling_expanding,2,Train,1242,1242,0,0,1242,0,0,37,37,0,37,0,0,1609714,1608653,1061,165,161,4
+SonarSource@sonarqube,rolling_expanding,2,ProbCalib,314,314,0,0,314,0,0,13,13,0,13,0,0,474866,474155,711,14,14,0
+SonarSource@sonarqube,rolling_expanding,2,ConfCalib,317,317,0,0,317,0,0,7,7,0,7,0,0,501695,500683,1012,7,7,0
+SonarSource@sonarqube,rolling_expanding,2,Test,308,308,0,0,308,0,0,5,5,0,5,0,0,503661,503429,232,8,8,0

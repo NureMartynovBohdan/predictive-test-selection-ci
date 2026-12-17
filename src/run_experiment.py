@@ -54,7 +54,7 @@ _root_dir = _this_dir.parent
 sys.path.insert(0, str(_this_dir))
 sys.path.insert(0, str(_root_dir))
 
-from simulator import CIHistorySimulator
+from simulator import CIHistorySimulator, attach_inventory_provenance, build_per_commit_inventory_metadata, build_per_commit_test_inventory
 from features import build_features_batch, FEATURE_COLS
 from models import (
     chrono_split_4,
@@ -71,9 +71,13 @@ from models import (
     compute_brier_skill_score,
 )
 from conformal import (
+    calibrate_global_conformal,
+    calibrate_residual_conformal,
     compute_conformal_scores,
     compute_global_threshold,
+    compute_residual_risk_samples,
     compute_tau_residual,
+    get_commit_applicability_map,
     select_tests_global,
     select_tests_residual_all_commits,
 )
@@ -85,6 +89,12 @@ from evaluate import (
     compute_budget_saved,
     compute_exact_binomial_ci_counts,
     compute_wilson_ci_counts,
+    evaluate_selection,
+)
+from static_inventory import (
+    INAPPLICABLE_SCOPES,
+    SCOPE_CONDITIONAL_STATIC,
+    SCOPE_FULL_CI,
 )
 
 # ---------------------------------------------------------------------------
@@ -137,6 +147,7 @@ INDETERMINATE_STATUSES = {
     "ambiguous_current",
     "ambiguous_current_unknown_env",
     "ambiguous_current_diff_env",
+    "ambiguous_cross_job_matrix",
     "mixed_current",
     "unobserved_candidate",
     "missing",
@@ -193,13 +204,81 @@ def build_project_data(
     print(f"    [features] building for {len(all_commits)} commits...", flush=True)
 
     df_features = build_features_batch(sim, all_commits, verbose=True)
+    meta_by_sha = dict(df_features.attrs.get("commit_inventory_metadata", {}))
+    if hasattr(sim, "get_commit_inventory_metadata"):
+        for sha in all_commits:
+            if sha not in meta_by_sha:
+                meta_by_sha[sha] = sim.get_commit_inventory_metadata(sha)
 
     # Pre-fetch ground truth once per commit (O(C) instead of O(N))
     print(f"    [ground_truth] revealing ground truth for {len(all_commits)} commits...", flush=True)
     gt_by_commit = {sha: sim.reveal_ground_truth(sha, policy=policy) for sha in all_commits}
 
     has_get_parent_source = hasattr(sim, "get_parent_source")
+    has_get_mapping_info = hasattr(sim, "get_commit_mapping_info")
+    commit_info_by_sha = {
+        sha: (sim.get_commit_mapping_info(sha) if has_get_mapping_info else {})
+        for sha in all_commits
+    }
+    comp_by_sha = (
+        {
+            r.commit_sha: r
+            for r in sim.get_commit_completeness_records(
+                include_fallback_parents=True,
+                gt_cache=gt_by_commit,
+            )
+        }
+        if hasattr(sim, "get_commit_completeness_records")
+        else {}
+    )
     cand_pairs_by_commit: Dict[str, set] = {}
+
+    def _tr_prov_dict(tr_obj, sha_str: str, c_info: dict) -> dict:
+        c_comp = comp_by_sha.get(sha_str)
+        comp_status = c_comp.commit_evaluation_status if c_comp is not None else "fully_observed"
+        p_map_stat = c_comp.parent_mapping_status if c_comp is not None else "confirmed"
+        unres_p_cas = bool(c_comp.unresolved_due_to_parent_mapping) if c_comp is not None else False
+        if tr_obj is not None:
+            j_tup = getattr(tr_obj, "job_ids", ())
+            b_tup = getattr(tr_obj, "build_ids", ())
+            return {
+                "source_version": str(getattr(tr_obj, "source_version", "stage2_2_temporal_integrity")),
+                "executed_sha": getattr(tr_obj, "executed_sha", sha_str),
+                "reported_sha": getattr(tr_obj, "reported_sha", c_info.get("reported_sha", sha_str)),
+                "second_parent_sha": getattr(tr_obj, "second_parent_sha", c_info.get("second_parent_sha")),
+                "mapping_status": str(getattr(tr_obj, "mapping_status", c_info.get("mapping_status", "unique_mapping"))),
+                "mapping_source": str(getattr(tr_obj, "mapping_source", c_info.get("mapping_source", ""))),
+                "is_pr": bool(getattr(tr_obj, "is_pr", c_info.get("is_pr", False))),
+                "pull_request_number": getattr(tr_obj, "pull_request_number", c_info.get("pull_request_number")),
+                "job_ids": ";".join(str(x) for x in j_tup),
+                "build_ids": ";".join(str(x) for x in b_tup),
+                "n_jobs": int(getattr(tr_obj, "n_jobs", 1)),
+                "n_builds": int(getattr(tr_obj, "n_builds", 0)),
+                "is_matrix_build": bool(getattr(tr_obj, "is_matrix_build", False)),
+                "cross_job_provenance": str(getattr(tr_obj, "cross_job_provenance", "single_job_single_run")),
+                "commit_evaluation_status": comp_status,
+                "parent_mapping_status": p_map_stat,
+                "unresolved_due_to_parent_mapping": unres_p_cas,
+            }
+        return {
+            "source_version": str(c_info.get("source_version", "stage2_2_temporal_integrity")),
+            "executed_sha": c_info.get("executed_sha", sha_str),
+            "reported_sha": c_info.get("reported_sha", sha_str),
+            "second_parent_sha": c_info.get("second_parent_sha"),
+            "mapping_status": str(c_info.get("mapping_status", "unique_mapping")),
+            "mapping_source": str(c_info.get("mapping_source", "")),
+            "is_pr": bool(c_info.get("is_pr", False)),
+            "pull_request_number": c_info.get("pull_request_number"),
+            "job_ids": "",
+            "build_ids": "",
+            "n_jobs": 0,
+            "n_builds": 0,
+            "is_matrix_build": False,
+            "cross_job_provenance": "unobserved_candidate",
+            "commit_evaluation_status": comp_status,
+            "parent_mapping_status": p_map_stat,
+            "unresolved_due_to_parent_mapping": unres_p_cas,
+        }
 
     if len(df_features) > 0:
         for sha_val, tname_val in zip(df_features["commit"], df_features["testName"]):
@@ -221,10 +300,12 @@ def build_project_data(
         flaky_flags: list[bool] = []
         flaky_reasons: list[str] = []
         parent_sources: list[str] = []
+        prov_rows: list[dict] = []
 
         for row in df_features.itertuples(index=False):
             sha = row.commit
             test_name = row.testName
+            c_info = commit_info_by_sha.get(sha, {})
             gt = gt_by_commit.get(sha)
             if gt is not None and test_name in gt.test_results:
                 tr = gt.test_results[test_name]
@@ -249,6 +330,7 @@ def build_project_data(
                 flaky_flags.append(bool(getattr(tr, "flaky", False)))
                 flaky_reasons.append(str(getattr(tr, "flaky_reason", "")))
                 parent_sources.append(tr.parent_source)
+                prov_rows.append(_tr_prov_dict(tr, sha, c_info))
             else:
                 # Candidate test from pre-run inventory not observed in CI logs for this SHA
                 labels.append(None)
@@ -268,6 +350,7 @@ def build_project_data(
                 flaky_reasons.append("")
                 p_src = sim.get_parent_source(sha) if has_get_parent_source else "none"
                 parent_sources.append(p_src)
+                prov_rows.append(_tr_prov_dict(None, sha, c_info))
 
         df_features = df_features.copy()
         df_features["in_candidate_inventory"] = True
@@ -289,6 +372,9 @@ def build_project_data(
         df_features["flaky"] = flaky_flags
         df_features["flaky_reason"] = flaky_reasons
         df_features["parent_source"] = parent_sources
+        df_prov = pd.DataFrame(prov_rows, index=df_features.index)
+        for pcol in df_prov.columns:
+            df_features[pcol] = df_prov[pcol]
 
     # Union tests that appeared ONLY in reveal_ground_truth(sha)
     extra_rows: list[dict] = []
@@ -296,6 +382,7 @@ def build_project_data(
         gt = gt_by_commit.get(sha)
         if gt is None:
             continue
+        c_info = commit_info_by_sha.get(sha, {})
         seen_cands = cand_pairs_by_commit.get(sha, ())
         c_idx = sim.get_commit_order(sha)
         for test_name, tr in gt.test_results.items():
@@ -334,10 +421,12 @@ def build_project_data(
                 "flaky_reason": str(getattr(tr, "flaky_reason", "")),
                 "parent_source": tr.parent_source,
             })
+            rec.update(_tr_prov_dict(tr, sha, c_info))
             extra_rows.append(rec)
 
     if len(df_features) == 0 and not extra_rows:
-        return df_features
+        df_features.attrs["commit_inventory_metadata"] = meta_by_sha
+        return attach_inventory_provenance(sim, df_features)
 
     if extra_rows:
         df_extra = pd.DataFrame(extra_rows)
@@ -351,6 +440,7 @@ def build_project_data(
         df_out = df_features
 
     df_out["in_candidate_inventory"] = df_out["in_candidate_inventory"].astype(bool)
+    df_out.attrs["commit_inventory_metadata"] = meta_by_sha
 
     ps_counts = df_out.groupby("commit")["parent_source"].first().value_counts()
     print(f"    [parent_source] { {str(k): int(v) for k, v in ps_counts.items()} }", flush=True)
@@ -374,7 +464,12 @@ def build_project_data(
         flush=True,
     )
 
-    return df_out
+    if hasattr(sim, "get_timeline_indices"):
+        df_out.attrs["timeline_indices_all"] = sim.get_timeline_indices(include_fallback_parents=True)
+        df_out.attrs["timeline_indices_git_parent"] = sim.get_timeline_indices(include_fallback_parents=False)
+        df_out.attrs["timeline_indices"] = list(df_out.attrs["timeline_indices_all"])
+
+    return attach_inventory_provenance(sim, df_out)
 
 
 def filter_valid_pairs(
@@ -414,6 +509,27 @@ def filter_valid_pairs(
     # and CMR denominator, while remaining in ConfCalib/Test selection, R(j), and budget.
     if len(work) > 0:
         work["label"] = pd.to_numeric(work["label"], errors="coerce")
+
+    if "timeline_indices_all" in df.attrs:
+        work.attrs["timeline_indices_all"] = list(df.attrs["timeline_indices_all"])
+    if "timeline_indices_git_parent" in df.attrs:
+        work.attrs["timeline_indices_git_parent"] = list(df.attrs["timeline_indices_git_parent"])
+    if "commit_inventory_metadata" in df.attrs:
+        raw_cmeta = dict(df.attrs["commit_inventory_metadata"])
+        if include_fallback_parents:
+            work.attrs["commit_inventory_metadata"] = raw_cmeta
+        else:
+            work.attrs["commit_inventory_metadata"] = {
+                sha: dict(info)
+                for sha, info in raw_cmeta.items()
+                if info.get("parent_source", "git_parent") == "git_parent"
+            }
+    if include_fallback_parents and "timeline_indices_all" in work.attrs:
+        work.attrs["timeline_indices"] = list(work.attrs["timeline_indices_all"])
+    elif (not include_fallback_parents) and "timeline_indices_git_parent" in work.attrs:
+        work.attrs["timeline_indices"] = list(work.attrs["timeline_indices_git_parent"])
+    elif "timeline_indices" in df.attrs:
+        work.attrs["timeline_indices"] = list(df.attrs["timeline_indices"])
 
     if verbose:
         total_removed_pairs = len(df) - len(work)
@@ -487,6 +603,7 @@ def _apply_phase_label_cutoffs(
     phases = [train_df, prob_calib_df, conf_calib_df, test_df]
     for i in range(len(phases) - 1):
         cur_df = phases[i]
+        cur_cmeta = cur_df.attrs.get("commit_inventory_metadata")
         nxt_df = phases[i + 1]
         if len(cur_df) == 0 or len(nxt_df) == 0:
             continue
@@ -495,6 +612,11 @@ def _apply_phase_label_cutoffs(
             for sha in nxt_df["commit"].unique()
             if sha in sim._commit_order
         ]
+        if hasattr(sim, "_timeline_commits") and "commit_idx" in nxt_df.columns and len(nxt_df) > 0:
+            nxt_min_idx = int(nxt_df["commit_idx"].min())
+            for tl_sha in sim._timeline_commits[nxt_min_idx:]:
+                nxt_jobs.append(sim.get_timeline_min_job(tl_sha))
+                break
         if not nxt_jobs:
             continue
         cutoff_job = min(nxt_jobs)
@@ -549,6 +671,22 @@ def _apply_phase_label_cutoffs(
                         cur_df.at[idx, "ambiguous_outcome_same_sha"] = bool(tr.mixed_outcomes_same_sha)
                     if "mixed_outcomes_same_sha" in cur_df.columns:
                         cur_df.at[idx, "mixed_outcomes_same_sha"] = bool(tr.mixed_outcomes_same_sha)
+                    if "job_ids" in cur_df.columns:
+                        cur_df.at[idx, "job_ids"] = ";".join(str(x) for x in getattr(tr, "job_ids", ()))
+                    if "build_ids" in cur_df.columns:
+                        cur_df.at[idx, "build_ids"] = ";".join(str(x) for x in getattr(tr, "build_ids", ()))
+                    if "n_jobs" in cur_df.columns:
+                        cur_df.at[idx, "n_jobs"] = int(getattr(tr, "n_jobs", 1))
+                    if "n_builds" in cur_df.columns:
+                        cur_df.at[idx, "n_builds"] = int(getattr(tr, "n_builds", 0))
+                    if "is_matrix_build" in cur_df.columns:
+                        cur_df.at[idx, "is_matrix_build"] = bool(getattr(tr, "is_matrix_build", False))
+                    if "cross_job_provenance" in cur_df.columns:
+                        cur_df.at[idx, "cross_job_provenance"] = str(getattr(tr, "cross_job_provenance", "single_job_single_run"))
+                    if "mapping_status" in cur_df.columns:
+                        cur_df.at[idx, "mapping_status"] = str(getattr(tr, "mapping_status", "unique_mapping"))
+                    if "mapping_source" in cur_df.columns:
+                        cur_df.at[idx, "mapping_source"] = str(getattr(tr, "mapping_source", ""))
                 else:
                     cur_df.at[idx, "label"] = np.nan
                     if "label_status" in cur_df.columns:
@@ -581,6 +719,20 @@ def _apply_phase_label_cutoffs(
                         cur_df.at[idx, "ambiguous_outcome_same_sha"] = False
                     if "mixed_outcomes_same_sha" in cur_df.columns:
                         cur_df.at[idx, "mixed_outcomes_same_sha"] = False
+                    if "job_ids" in cur_df.columns:
+                        cur_df.at[idx, "job_ids"] = ""
+                    if "build_ids" in cur_df.columns:
+                        cur_df.at[idx, "build_ids"] = ""
+                    if "n_jobs" in cur_df.columns:
+                        cur_df.at[idx, "n_jobs"] = 0
+                    if "n_builds" in cur_df.columns:
+                        cur_df.at[idx, "n_builds"] = 0
+                    if "is_matrix_build" in cur_df.columns:
+                        cur_df.at[idx, "is_matrix_build"] = False
+                    if "cross_job_provenance" in cur_df.columns:
+                        cur_df.at[idx, "cross_job_provenance"] = "unobserved_candidate"
+        if cur_cmeta is not None:
+            cur_df.attrs["commit_inventory_metadata"] = cur_cmeta
         phases[i] = cur_df
 
     return phases[0], phases[1], phases[2], phases[3]
@@ -671,7 +823,11 @@ def run_one(
 
     # --- 4-way split ---
     train_df, prob_calib_df, conf_calib_df, test_df = chrono_split_4(
-        df, TRAIN_FRAC, PROB_CALIB_FRAC, CONF_CALIB_FRAC
+        df,
+        TRAIN_FRAC,
+        PROB_CALIB_FRAC,
+        CONF_CALIB_FRAC,
+        timeline_indices=df.attrs.get("timeline_indices"),
     )
     train_df, prob_calib_df, conf_calib_df, test_df = _apply_phase_label_cutoffs(
         sim, sim.label_policy, train_df, prob_calib_df, conf_calib_df, test_df
@@ -810,49 +966,97 @@ def run_one(
         flush=True,
     )
 
-    scores = compute_conformal_scores(conf_calib_df, probs_conf_calib)
-    conf_score_min = float(np.min(scores)) if len(scores) > 0 else float("nan")
-    conf_score_median = float(np.median(scores)) if len(scores) > 0 else float("nan")
-
-    # --- Conformal + evaluation per alpha (on full ground truth test_df) ---
+    # --- Conformal + evaluation per alpha (with Stage 3.4 applicability & exclusion guards) ---
     cand_mask_eval = _candidate_mask(test_df)
+    app_map_conf = get_commit_applicability_map(conf_calib_df)
+    app_map_test = get_commit_applicability_map(test_df)
+    pre_scores_conf = compute_conformal_scores(conf_calib_df, probs_conf_calib, return_metadata=True, app_map=app_map_conf)
+    pre_risks_conf = compute_residual_risk_samples(conf_calib_df, probs_conf_calib, app_map=app_map_conf)
+    baseline_cache: dict = {}
     all_rows: list[dict] = []
     for alpha in ALPHAS:
-        lambda_ = compute_global_threshold(scores, alpha)
-        tau = compute_tau_residual(conf_calib_df, probs_conf_calib, alpha)
+        cal_g = calibrate_global_conformal(
+            conf_calib_df, probs_conf_calib, alpha,
+            app_map=app_map_conf, precomputed_scores=pre_scores_conf,
+        )
+        cal_r = calibrate_residual_conformal(
+            conf_calib_df, probs_conf_calib, alpha,
+            app_map=app_map_conf, precomputed_scores=pre_scores_conf, precomputed_risks=pre_risks_conf,
+        )
 
-        min_n = min_defective_for_nonzero_threshold(alpha)
-        suff = bool(n_def_conf >= min_n)
-        cal_status = "ok" if suff else "insufficient_for_nonzero_threshold"
+        lambda_ = float(cal_g["threshold"])
+        tau = float(cal_r["threshold"])
+        n_def_conf_valid = int(cal_g["n_def_conf_calib_valid"])
+        n_def_conf_excl = int(cal_g["n_def_conf_calib_excluded_unresolved"])
+        n_def_conf_excl_tree = int(cal_g["n_def_conf_calib_excluded_missing_tree"])
+        n_def_conf_sole_unres = int(cal_g["n_def_conf_sole_unresolved"])
+        conf_score_min = float(cal_g["conf_score_min"])
+        conf_score_median = float(cal_g["conf_score_median"])
+
+        min_n = int(cal_g["min_def_conf_nonzero"])
+        suff = bool(cal_g["sufficient_for_nonzero_threshold"])
+        thresh_avail_g = bool(
+            cal_g["threshold_available"]
+            and np.isfinite(lambda_)
+            and not str(cal_g["calibration_status"]).startswith("unavailable")
+        )
+        thresh_avail_r = bool(
+            cal_r["threshold_available"]
+            and np.isfinite(tau)
+            and not str(cal_r["calibration_status"]).startswith("unavailable")
+        )
+        thresh_avail = thresh_avail_g
+        cal_status = str(cal_g["calibration_status"])
+        cal_scope = str(cal_g["calibration_scope"])
+        lam_eff = lambda_ if thresh_avail_g else float("nan")
+        tau_eff = tau if thresh_avail_r else float("nan")
+
+        lam_disp = f"{lam_eff:.4f}" if np.isfinite(lam_eff) else "UNAVAILABLE"
+        tau_disp = f"{tau_eff:.4f}" if np.isfinite(tau_eff) else "UNAVAILABLE"
+        smin_disp = f"{conf_score_min:.4f}" if np.isfinite(conf_score_min) else "nan"
         print(
-            f"    [conformal] alpha={alpha:.2f}, lambda={lambda_:.4f}, tau={tau:.4f} "
-            f"(def_conf={n_def_conf}, min_for_nonzero={min_n}, status={cal_status}, "
-            f"S_min={conf_score_min:.4f}, prob_p90={prob_p90:.4f})",
+            f"    [conformal] alpha={alpha:.2f}, lambda={lam_disp}, tau={tau_disp} "
+            f"(def_conf_valid={n_def_conf_valid}/{n_def_conf}, excl_unres={n_def_conf_excl}, "
+            f"min_for_nonzero={min_n}, status={cal_status}, scope={cal_scope}, "
+            f"S_min={smin_disp}, prob_p90={prob_p90:.4f})",
             flush=True,
         )
 
         eff_dur_col = "actual_duration_total" if "actual_duration_total" in test_df.columns else "actual_duration"
+        out_masks: dict = {}
         rows = compare_all_methods(
             df_test=test_df,
             probs_test=probs_test,
-            threshold_global=lambda_,
-            tau_residual=tau,
+            threshold_global=lam_eff,
+            tau_residual=tau_eff,
             alpha=alpha,
             rng=np.random.default_rng(seed + int(alpha * 1000)),
             duration_col=eff_dur_col,
             df_val=conf_calib_df,
             probs_val=probs_conf_calib,
             top_k_budgets=TOP_K_BUDGETS,
+            threshold_fallback_when_insufficient=None,
+            baseline_cache=baseline_cache,
+            out_masks=out_masks,
         )
 
         if miss_records_out is not None:
             probs_eval = np.where(cand_mask_eval, np.asarray(probs_test, dtype=float), 0.0)
-            sel_g = select_tests_global(test_df, probs_eval, lambda_)
-            mask_g = test_df.index.isin(sel_g.index) & cand_mask_eval
-            sel_r = select_tests_residual_all_commits(test_df, probs_eval, tau)
-            mask_r = test_df.index.isin(sel_r.index) & cand_mask_eval
-            for m_label, m_mask in (("global_conformal", mask_g), ("residual_risk", mask_r)):
-                _, m_recs = analyze_miss_causes(test_df, m_mask, probs_test=probs_eval)
+            miss_pairs = []
+            if thresh_avail_g:
+                m_g = out_masks.get("global_conformal")
+                if m_g is None:
+                    sel_g = select_tests_global(test_df, probs_eval, lam_eff, app_map=app_map_test)
+                    m_g = test_df.index.isin(sel_g.index) & cand_mask_eval
+                miss_pairs.append(("global_conformal", m_g))
+            if thresh_avail_r:
+                m_r = out_masks.get("residual_risk")
+                if m_r is None:
+                    sel_r = select_tests_residual_all_commits(test_df, probs_eval, tau_eff, app_map=app_map_test)
+                    m_r = test_df.index.isin(sel_r.index) & cand_mask_eval
+                miss_pairs.append(("residual_risk", m_r))
+            for m_label, m_mask in miss_pairs:
+                _, m_recs = analyze_miss_causes(test_df, m_mask, probs_test=probs_eval, app_map=app_map_test)
                 for rec in m_recs:
                     rec["project"] = project
                     rec["seed"] = seed
@@ -894,26 +1098,74 @@ def run_one(
             row["inv_miss_fail_rate_test"] = inv_diag["inv_miss_fail_rate_test"]
             row["inv_miss_commit_rate_test"] = inv_diag["inv_miss_commit_rate_test"]
             row["n_inv_miss_only_defective_commits"] = inv_diag["n_inv_miss_only_defective_commits"]
-            row["n_def_conf_calib"] = n_def_conf
+            row["n_def_conf_calib"] = n_def_conf_valid
+            row["n_def_conf_calib_total"] = n_def_conf
+            row["n_def_conf_calib_valid"] = n_def_conf_valid
+            row["n_def_conf_calib_excluded_unresolved"] = n_def_conf_excl
+            row["n_def_conf_calib_excluded_missing_tree"] = n_def_conf_excl_tree
+            row["n_def_conf_sole_unresolved"] = n_def_conf_sole_unres
+            n_def_test_sole = int(
+                row.get("n_inapplicable_defective_commits", 0)
+                + row.get("n_sole_unresolved_partial_defective_commits", 0)
+            )
+            n_def_test_univ = int(row.get("n_defective_full_ci_universe", n_def_test))
+            rate_conf_sole = (n_def_conf_sole_unres / n_def_conf) if n_def_conf > 0 else 0.0
+            rate_test_sole = (n_def_test_sole / n_def_test_univ) if n_def_test_univ > 0 else 0.0
+            row["n_def_test_sole_unresolved"] = n_def_test_sole
+            row["conf_vs_test_sole_unresolved_shift"] = rate_test_sole - rate_conf_sole
+            row["exchangeability_warning_sole_unresolved_shift"] = bool(
+                abs(rate_test_sole - rate_conf_sole) > 0.05
+            )
             row["n_def_test"] = n_def_test
-            row["n_def_conf_plus_test"] = n_def_conf_plus_test
-            row["meets_150_conf_test"] = bool(n_def_conf_plus_test >= 150)
+            row["n_def_conf_plus_test"] = n_def_conf_valid + int(row.get("n_defective_commits", n_def_test))
+            row["meets_150_conf_test"] = bool((n_def_conf_valid + int(row.get("n_defective_commits", n_def_test))) >= 150)
+            m_name_row = str(row["method"])
+            if m_name_row in {"global_conformal", "global_conformal_cost_aware", "global_conformal_qtf", "random_matched"}:
+                m_thr_avail = thresh_avail_g
+                m_cal_status = str(cal_g["calibration_status"])
+                m_cal_scope = str(cal_g["calibration_scope"])
+                m_suff = bool(cal_g["sufficient_for_nonzero_threshold"])
+            elif m_name_row in {"residual_risk", "residual_risk_cost_aware"}:
+                m_thr_avail = thresh_avail_r
+                m_cal_status = str(cal_r["calibration_status"])
+                m_cal_scope = str(cal_r["calibration_scope"])
+                m_suff = bool(cal_r["sufficient_for_nonzero_threshold"])
+            else:
+                m_thr_avail = thresh_avail
+                m_cal_status = cal_status
+                m_cal_scope = cal_scope
+                m_suff = suff
+
             row["min_def_conf_nonzero"] = min_n
-            row["sufficient_for_nonzero_threshold"] = suff
-            row["meets_conf_criteria"] = bool(n_def_conf >= min_n)
+            row["sufficient_for_nonzero_threshold"] = m_suff
+            row["calibration_threshold_available"] = bool(m_thr_avail)
+            row["calibration_scope"] = m_cal_scope
+            row["meets_conf_criteria"] = bool(n_def_conf_valid >= min_n and n_def_conf_valid > 0 and m_thr_avail)
             up95_row = float(
                 row.get(
                     "cmr_clopper_pearson_one_sided_upper_95",
                     row.get("cmr_upper_95", float("nan")),
                 )
             )
-            row["meets_test_criteria"] = _meets_test_criterion(up95_row, alpha, n_def_test)
-            row["meets_min_test_defects_for_zero_miss"] = bool(
-                n_def_test >= _required_test_defects_for_u95(alpha)
+            n_def_for_test_ci = int(row.get("n_defective_commits", n_def_test))
+            row["meets_test_criteria"] = (
+                _meets_test_criterion(up95_row, alpha, n_def_for_test_ci)
+                if (np.isfinite(up95_row) and np.isfinite(row.get("cmr", float("nan"))) and n_def_for_test_ci > 0)
+                else False
             )
-            row["calibration_status"] = cal_status
-            row["lambda"] = lambda_
-            row["tau"] = tau
+            row["meets_min_test_defects_for_zero_miss"] = bool(
+                n_def_for_test_ci >= _required_test_defects_for_u95(alpha)
+            )
+            row["full_ci_guarantee_claimed"] = bool(
+                row.get("threshold_available", True)
+                and row.get("full_ci_guarantee_eligible", False)
+                and row["meets_test_criteria"]
+                and row["meets_conf_criteria"]
+                and n_def_test_sole == 0
+            )
+            row["calibration_status"] = m_cal_status
+            row["lambda"] = lam_eff
+            row["tau"] = tau_eff
             all_rows.append(row)
 
     return all_rows
@@ -951,6 +1203,8 @@ def run_all(
         try:
             print(f"  [simulator] loading {project}...", flush=True)
             sim = CIHistorySimulator(RTP_ROOT, project)
+            if hasattr(sim, "warm_static_inventory"):
+                sim.warm_static_inventory()
             print(f"  [simulator] {len(sim.get_all_commits())} commits loaded", flush=True)
 
             print(f"  [data] building features + labels (policy={policy})...", flush=True)
@@ -1056,6 +1310,22 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         "pct_duration_selected", "ttff", "apfdc", "pr_auc_test",
     ]
     for opt_col in [
+        "cmr_applicable",
+        "cmr_full_ci_applicable",
+        "cmr_conditional_static_subset",
+        "cmr_worst_case_full_ci",
+        "unresolved_sole_defect_lower_bound",
+        "budget_saving_on_applicable",
+        "exact_budget_saving",
+        "partial_observed_budget_saving",
+        "duration_coverage",
+        "valid_selection_commits",
+        "inapplicable_commits",
+        "abstained_commits",
+        "confirmed_empty_commits",
+        "inapplicable_commit_rate",
+        "unknown_full_ci_runtime_count",
+        "applicable_unknown_runtime_count",
         "n_selected_unknown_duration",
         "pct_selected_unknown_duration",
         "n_selected_partial_unknown_duration",
@@ -1098,12 +1368,27 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         "n_inv_miss_only_defective_commits",
         "n_defective_commits",
         "n_missed_defective_commits",
+        "n_defective_full_ci_universe",
+        "n_defective_applicable",
+        "n_missed_applicable",
+        "n_defective_full_ci_applicable",
+        "n_missed_full_ci_applicable",
+        "n_defective_conditional_static",
+        "n_missed_conditional_static",
+        "n_inapplicable_defective_commits",
+        "n_sole_unresolved_partial_defective_commits",
         "n_indeterminate_commits",
         "miss_missing_from_inventory",
+        "miss_missing_source_tree",
+        "miss_unresolved_inventory",
+        "miss_confirmed_config_or_deleted",
         "miss_empty_prefix",
         "miss_no_prior_history",
         "miss_score_below_cutoff",
         "n_def_conf_calib",
+        "n_def_conf_calib_total",
+        "n_def_conf_calib_valid",
+        "n_def_conf_calib_excluded_unresolved",
         "n_def_test",
         "n_def_conf_plus_test",
     ]:
@@ -1126,8 +1411,11 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         elif "cmr_upper_95" in grp.columns:
             sort_cols.append("cmr_upper_95")
         sort_cols.append("cmr")
-        w_idx = grp.sort_values(sort_cols, ascending=False).index[0]
-        w = grp.loc[w_idx]
+        fin_grp = grp[grp["cmr"].notna()] if "cmr" in grp.columns else grp
+        target_grp = fin_grp if len(fin_grp) > 0 else grp
+        w_idx = target_grp.sort_values(sort_cols, ascending=False).index[0]
+        w = target_grp.loc[w_idx]
+        w_cmr_finite = bool(np.isfinite(w["cmr"])) if "cmr" in w else False
         w_n = int(w["n_defective_commits"]) if "n_defective_commits" in w else 0
         w_m = int(w["n_missed_defective_commits"]) if "n_missed_defective_commits" in w else 0
         ex_lo = float(w["cmr_clopper_pearson_two_sided_low"]) if "cmr_clopper_pearson_two_sided_low" in w else (
@@ -1145,19 +1433,22 @@ def aggregate_results(all_results: list) -> pd.DataFrame:
         w_hi = float(w["cmr_wilson_two_sided_high"]) if "cmr_wilson_two_sided_high" in w else (
             float(w["cmr_ci_high"]) if "cmr_ci_high" in w else float("nan")
         )
-        if w_n > 0 and (np.isnan(ex_hi) or np.isnan(up95)):
+        if w_cmr_finite and w_n > 0 and (np.isnan(ex_hi) or np.isnan(up95)):
             _, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(w_m, w_n)
-        if w_n > 0 and np.isnan(w_hi):
+        if w_cmr_finite and w_n > 0 and np.isnan(w_hi):
             _, w_lo, w_hi = compute_wilson_ci_counts(w_m, w_n)
+        if not w_cmr_finite:
+            ex_lo = ex_hi = up95 = w_lo = w_hi = float("nan")
         n_conf_w = int(w["n_def_conf_calib"]) if "n_def_conf_calib" in w else 0
         meets_conf = (
             bool(w["meets_conf_criteria"])
             if "meets_conf_criteria" in w
             else bool(n_conf_w >= min_defective_for_nonzero_threshold(float(alpha)))
         )
-        meets_test_worst = _meets_test_criterion(up95, float(alpha), w_n)
+        meets_test_worst = _meets_test_criterion(up95, float(alpha), w_n) if w_cmr_finite else False
         meets_test = bool(
-            meets_test_worst
+            w_cmr_finite
+            and meets_test_worst
             and (bool(grp["meets_test_criteria"].all()) if "meets_test_criteria" in grp.columns else True)
         )
         meets_min_n = bool(w_n >= _required_test_defects_for_u95(float(alpha)))
@@ -1222,25 +1513,189 @@ def build_calibration_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
     return summary.sort_values("project")
 
 
+def _resolve_guarantee_scope(df_grp: pd.DataFrame) -> str:
+    """Resolve group-level guarantee_scope without blindly picking .iloc[0]."""
+    if "guarantee_scope" not in df_grp.columns or len(df_grp) == 0:
+        return "unknown"
+    vals = [
+        str(v).strip()
+        for v in df_grp["guarantee_scope"].dropna().tolist()
+        if str(v).strip()
+    ]
+    if not vals:
+        return "unknown"
+    uniq = sorted(set(vals))
+    if len(uniq) == 1:
+        return uniq[0]
+    if set(uniq) <= set(INAPPLICABLE_SCOPES):
+        return "inapplicable"
+    return "mixed"
+
+
+def _guarantee_scope_bucket(scope_val: str) -> str:
+    """Map guarantee_scope onto Stage 3.6 stratification buckets."""
+    if scope_val == SCOPE_FULL_CI:
+        return "full_ci_applicable"
+    if scope_val == SCOPE_CONDITIONAL_STATIC:
+        return "conditional_static_inventory_only"
+    if scope_val in INAPPLICABLE_SCOPES or scope_val == "inapplicable":
+        return "inapplicable"
+    return "mixed_or_unknown"
+
+
+def _weighted_savings_agg(raw_sub: pd.DataFrame, scope_label: str, scope_bucket: str, has_explicit_scope: bool) -> Dict[str, Any]:
+    """Compute duration-weighted & pair-weighted cross-project aggregate over a slice."""
+    seed_agg: list[dict] = []
+    for _, sgrp in raw_sub.groupby("seed", sort=True):
+        tot_d = float(sgrp["total_test_duration"].dropna().sum()) if sgrp["total_test_duration"].notna().any() else float("nan")
+        sel_d = float(sgrp["selected_test_duration"].dropna().sum()) if sgrp["selected_test_duration"].notna().any() else float("nan")
+        tot_p = float(sgrp["n_obs_pairs"].dropna().sum()) if sgrp["n_obs_pairs"].notna().any() else 0.0
+        sel_p = float(sgrp["n_selected_obs_pairs"].dropna().sum()) if sgrp["n_selected_obs_pairs"].notna().any() else 0.0
+        v_c = float(sgrp["valid_selection_commits"].sum()) if "valid_selection_commits" in sgrp.columns else 0.0
+        i_c = float(sgrp["inapplicable_commits"].sum()) if "inapplicable_commits" in sgrp.columns else 0.0
+        a_c = float(sgrp["abstained_commits"].sum()) if "abstained_commits" in sgrp.columns else 0.0
+        u_r = float(sgrp["unknown_full_ci_runtime_count"].sum()) if "unknown_full_ci_runtime_count" in sgrp.columns else 0.0
+
+        exact_col_ok = True
+        if "exact_budget_saving" in sgrp.columns:
+            exact_col_ok = bool(sgrp["exact_budget_saving"].notna().all())
+        elif "pct_duration_saved" in sgrp.columns:
+            exact_col_ok = bool(sgrp["pct_duration_saved"].notna().all())
+
+        part_sav = (1.0 - sel_d / tot_d) if (np.isfinite(tot_d) and tot_d > 0 and np.isfinite(sel_d)) else float("nan")
+        exact_sav = part_sav if exact_col_ok else float("nan")
+
+        dur_cov = (
+            float(sgrp["duration_coverage"].mean())
+            if ("duration_coverage" in sgrp.columns and sgrp["duration_coverage"].notna().any())
+            else float("nan")
+        )
+
+        # CMR is only compatible inside a single non-inapplicable, non-mixed scope bucket
+        cmr_compatible = (
+            scope_bucket not in {"inapplicable", "mixed_or_unknown"}
+            or (not has_explicit_scope and scope_label == "unknown")
+        )
+        if cmr_compatible and "cmr" in sgrp.columns and sgrp["cmr"].notna().all() and "n_defective_commits" in sgrp.columns:
+            n_def_tot = float(sgrp["n_defective_commits"].sum())
+            n_miss_tot = float(sgrp["n_missed_defective_commits"].sum()) if "n_missed_defective_commits" in sgrp.columns else float("nan")
+            cmr_v = (n_miss_tot / n_def_tot) if (n_def_tot > 0 and np.isfinite(n_miss_tot)) else (0.0 if n_def_tot == 0 else float("nan"))
+        else:
+            n_def_tot = float("nan")
+            n_miss_tot = float("nan")
+            cmr_v = float("nan")
+
+        seed_agg.append({
+            "pct_tests_selected": (sel_p / tot_p) if tot_p > 0 else float("nan"),
+            "pct_duration_saved": exact_sav,
+            "exact_budget_saving": exact_sav,
+            "partial_observed_budget_saving": part_sav,
+            "duration_coverage": dur_cov,
+            "budget_saving_on_applicable": exact_sav,
+            "valid_selection_commits": v_c,
+            "inapplicable_commits": i_c,
+            "abstained_commits": a_c,
+            "inapplicable_commit_rate": (i_c / (v_c + i_c)) if (v_c + i_c) > 0 else 0.0,
+            "unknown_full_ci_runtime_count": u_r,
+            "cmr": cmr_v,
+            "cmr_numerator": n_miss_tot,
+            "cmr_denominator": n_def_tot,
+            "total_test_duration": tot_d,
+            "selected_test_duration": sel_d,
+        })
+    s_df = pd.DataFrame(seed_agg)
+    cmr_valid = s_df["cmr"].notna().any()
+    return {
+        "pct_tests_selected": float(s_df["pct_tests_selected"].mean()),
+        "pct_duration_saved": float(s_df["pct_duration_saved"].mean()),
+        "exact_budget_saving": float(s_df["exact_budget_saving"].mean()),
+        "partial_observed_budget_saving": float(s_df["partial_observed_budget_saving"].mean()),
+        "duration_coverage": float(s_df["duration_coverage"].mean()),
+        "budget_saving_on_applicable": float(s_df["budget_saving_on_applicable"].mean()),
+        "valid_selection_commits": float(s_df["valid_selection_commits"].mean()),
+        "inapplicable_commits": float(s_df["inapplicable_commits"].mean()),
+        "abstained_commits": float(s_df["abstained_commits"].mean()),
+        "inapplicable_commit_rate": float(s_df["inapplicable_commit_rate"].mean()),
+        "unknown_full_ci_runtime_count": float(s_df["unknown_full_ci_runtime_count"].mean()),
+        "cmr": float(s_df["cmr"].mean()) if cmr_valid else float("nan"),
+        "cmr_numerator": float(s_df["cmr_numerator"].mean()) if cmr_valid else float("nan"),
+        "cmr_denominator": float(s_df["cmr_denominator"].mean()) if cmr_valid else float("nan"),
+        "cmr_aggregation_scope": (
+            scope_label
+            if cmr_valid
+            else ("refused_incompatible_guarantee_scopes" if scope_bucket == "mixed_or_unknown" else "unavailable_or_inapplicable")
+        ),
+        "budget_aggregation_scope": f"applicable_commits_duration_weighted:{scope_bucket}",
+        "total_test_duration": float(s_df["total_test_duration"].mean()),
+        "selected_test_duration": float(s_df["selected_test_duration"].mean()),
+    }
+
+
 def build_savings_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
-    """Summarize test selection and duration savings per project plus unweighted macro mean
-    and actual CI-duration-weighted cross-project aggregate.
+    """Summarize test selection and duration savings per project and stratified by
+    compatible ``guarantee_scope``. Refuses to aggregate CMR across incompatible scopes.
     """
     if len(raw_df) == 0:
         return pd.DataFrame()
 
+    has_explicit_scope = "guarantee_scope" in raw_df.columns
     rows: list[dict] = []
+
     # 1. Per-project averages across seeds
     for (proj, method, alpha), grp in raw_df.groupby(["project", "method", "alpha"], sort=True):
+        g_scope = _resolve_guarantee_scope(grp)
+        g_bucket = _guarantee_scope_bucket(g_scope)
+        fin_cmr = grp["cmr"].notna().any() if "cmr" in grp.columns else False
+        scope_ok_for_cmr = (
+            g_bucket not in {"inapplicable", "mixed_or_unknown"}
+            or (not has_explicit_scope and g_scope == "unknown")
+        )
+        cmr_val = float(grp["cmr"].mean()) if (fin_cmr and scope_ok_for_cmr) else float("nan")
+        cmr_num = (
+            float(grp["n_missed_defective_commits"].mean())
+            if ("n_missed_defective_commits" in grp.columns and np.isfinite(cmr_val))
+            else float("nan")
+        )
+        cmr_den = (
+            float(grp["n_defective_commits"].mean())
+            if ("n_defective_commits" in grp.columns and np.isfinite(cmr_val))
+            else (float(grp["n_defective_commits"].mean()) if "n_defective_commits" in grp.columns else float("nan"))
+        )
+        exact_sav = (
+            float(grp["exact_budget_saving"].mean())
+            if "exact_budget_saving" in grp.columns
+            else float(grp["pct_duration_saved"].mean())
+        )
+        part_sav = (
+            float(grp["partial_observed_budget_saving"].mean())
+            if "partial_observed_budget_saving" in grp.columns
+            else float(grp["pct_duration_saved"].mean())
+        )
+        dur_cov = float(grp["duration_coverage"].mean()) if "duration_coverage" in grp.columns else float("nan")
         rows.append({
             "row_type": "per_project",
             "project": proj,
             "method": method,
             "guarantee_type": grp["guarantee_type"].iloc[0] if "guarantee_type" in grp.columns else METHOD_ROLES.get(method, "baseline"),
+            "guarantee_scope": g_scope,
+            "guarantee_scope_bucket": g_bucket,
             "alpha": float(alpha),
             "pct_tests_selected": float(grp["pct_tests_selected"].mean()),
             "pct_duration_saved": float(grp["pct_duration_saved"].mean()),
-            "cmr": float(grp["cmr"].mean()),
+            "exact_budget_saving": exact_sav,
+            "partial_observed_budget_saving": part_sav,
+            "duration_coverage": dur_cov,
+            "budget_saving_on_applicable": float(grp["budget_saving_on_applicable"].mean()) if "budget_saving_on_applicable" in grp.columns else exact_sav,
+            "valid_selection_commits": float(grp["valid_selection_commits"].mean()) if "valid_selection_commits" in grp.columns else float("nan"),
+            "inapplicable_commits": float(grp["inapplicable_commits"].mean()) if "inapplicable_commits" in grp.columns else 0.0,
+            "abstained_commits": float(grp["abstained_commits"].mean()) if "abstained_commits" in grp.columns else 0.0,
+            "inapplicable_commit_rate": float(grp["inapplicable_commit_rate"].mean()) if "inapplicable_commit_rate" in grp.columns else 0.0,
+            "unknown_full_ci_runtime_count": float(grp["unknown_full_ci_runtime_count"].mean()) if "unknown_full_ci_runtime_count" in grp.columns else 0.0,
+            "cmr": cmr_val,
+            "cmr_numerator": cmr_num,
+            "cmr_denominator": cmr_den,
+            "cmr_aggregation_scope": g_scope if np.isfinite(cmr_val) else ("unavailable_or_inapplicable" if g_bucket == "inapplicable" else "refused_incompatible_guarantee_scopes"),
+            "budget_aggregation_scope": f"applicable_commits_in:{proj}",
             "total_test_duration": float(grp["total_test_duration"].mean()) if "total_test_duration" in grp.columns else float("nan"),
             "selected_test_duration": float(grp["selected_test_duration"].mean()) if "selected_test_duration" in grp.columns else float("nan"),
         })
@@ -1249,56 +1704,89 @@ def build_savings_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
     if len(per_proj_df) == 0:
         return per_proj_df
 
-    # 2. Unweighted macro mean across projects
-    for (method, alpha), grp in per_proj_df.groupby(["method", "alpha"], sort=True):
-        rows.append({
-            "row_type": "macro_mean_across_projects",
-            "project": "ALL_MACRO",
-            "method": method,
-            "guarantee_type": grp["guarantee_type"].iloc[0],
-            "alpha": float(alpha),
-            "pct_tests_selected": float(grp["pct_tests_selected"].mean()),
-            "pct_duration_saved": float(grp["pct_duration_saved"].mean()),
-            "cmr": float(grp["cmr"].mean()),
-            "total_test_duration": float(grp["total_test_duration"].sum()),
-            "selected_test_duration": float(grp["selected_test_duration"].sum()),
-        })
+    def _emit_macro_row(row_type_label: str, proj_label: str, g_scope_str: str, g_bucket_str: str, pgrp: pd.DataFrame) -> dict:
+        v_sum = float(pgrp["valid_selection_commits"].sum()) if pgrp["valid_selection_commits"].notna().any() else float("nan")
+        i_sum = float(pgrp["inapplicable_commits"].sum())
+        cmr_ok = (
+            g_bucket_str not in {"inapplicable", "mixed_or_unknown"}
+            or (not has_explicit_scope and g_scope_str == "unknown")
+        ) and bool(pgrp["cmr"].notna().all())
+        c_val = float(pgrp["cmr"].mean()) if cmr_ok else float("nan")
+        c_num = float(pgrp["cmr_numerator"].sum()) if (cmr_ok and pgrp["cmr_numerator"].notna().any()) else float("nan")
+        c_den = float(pgrp["cmr_denominator"].sum()) if (cmr_ok and pgrp["cmr_denominator"].notna().any()) else float("nan")
+        return {
+            "row_type": row_type_label,
+            "project": proj_label,
+            "method": str(pgrp["method"].iloc[0]),
+            "guarantee_type": str(pgrp["guarantee_type"].iloc[0]),
+            "guarantee_scope": g_scope_str,
+            "guarantee_scope_bucket": g_bucket_str,
+            "alpha": float(pgrp["alpha"].iloc[0]),
+            "pct_tests_selected": float(pgrp["pct_tests_selected"].mean()),
+            "pct_duration_saved": float(pgrp["pct_duration_saved"].mean()),
+            "exact_budget_saving": float(pgrp["exact_budget_saving"].mean()),
+            "partial_observed_budget_saving": float(pgrp["partial_observed_budget_saving"].mean()),
+            "duration_coverage": float(pgrp["duration_coverage"].mean()),
+            "budget_saving_on_applicable": float(pgrp["budget_saving_on_applicable"].mean()),
+            "valid_selection_commits": v_sum,
+            "inapplicable_commits": i_sum,
+            "abstained_commits": float(pgrp["abstained_commits"].sum()),
+            "inapplicable_commit_rate": float(i_sum / (v_sum + i_sum)) if (np.isfinite(v_sum) and (v_sum + i_sum) > 0) else 0.0,
+            "unknown_full_ci_runtime_count": float(pgrp["unknown_full_ci_runtime_count"].sum()),
+            "cmr": c_val,
+            "cmr_numerator": c_num,
+            "cmr_denominator": c_den,
+            "cmr_aggregation_scope": g_scope_str if cmr_ok else ("refused_incompatible_guarantee_scopes" if g_bucket_str == "mixed_or_unknown" else "unavailable_or_inapplicable"),
+            "budget_aggregation_scope": f"macro_mean_applicable_commits:{g_bucket_str}",
+            "total_test_duration": float(pgrp["total_test_duration"].sum()),
+            "selected_test_duration": float(pgrp["selected_test_duration"].sum()),
+        }
 
-    # 3. Duration-weighted & pair-weighted cross-project aggregate (per seed, then averaged)
+    # 2. Macro mean across projects (overall + per compatible guarantee_scope_bucket)
+    for (_, _), grp in per_proj_df.groupby(["method", "alpha"], sort=True):
+        macro_scope = _resolve_guarantee_scope(grp)
+        macro_bucket = _guarantee_scope_bucket(macro_scope)
+        rows.append(_emit_macro_row("macro_mean_across_projects", "ALL_MACRO", macro_scope, macro_bucket, grp))
+        for sb, sgrp in grp.groupby("guarantee_scope_bucket", sort=True):
+            sub_scope = _resolve_guarantee_scope(sgrp)
+            rows.append(_emit_macro_row("scope_stratified_macro_mean", f"SCOPE:{sb}", sub_scope, sb, sgrp))
+
+    # 3. Duration-weighted & pair-weighted cross-project aggregate (overall + per compatible scope bucket)
     if {"total_test_duration", "selected_test_duration", "n_obs_pairs", "n_selected_obs_pairs"}.issubset(raw_df.columns):
-        seed_agg: list[dict] = []
-        for (seed, method, alpha), grp in raw_df.groupby(["seed", "method", "alpha"], sort=True):
-            tot_d = float(grp["total_test_duration"].sum())
-            sel_d = float(grp["selected_test_duration"].sum())
-            tot_p = float(grp["n_obs_pairs"].sum())
-            sel_p = float(grp["n_selected_obs_pairs"].sum())
-            n_def_tot = float(grp["n_defective_commits"].sum()) if "n_defective_commits" in grp.columns else 0.0
-            n_miss_tot = float(grp["n_missed_defective_commits"].sum()) if "n_missed_defective_commits" in grp.columns else 0.0
-            seed_agg.append({
-                "seed": seed,
-                "method": method,
-                "guarantee_type": grp["guarantee_type"].iloc[0] if "guarantee_type" in grp.columns else METHOD_ROLES.get(method, "baseline"),
-                "alpha": float(alpha),
-                "pct_tests_selected": (sel_p / tot_p) if tot_p > 0 else float("nan"),
-                "pct_duration_saved": (1.0 - sel_d / tot_d) if tot_d > 0 else float("nan"),
-                "cmr": (n_miss_tot / n_def_tot) if n_def_tot > 0 else float("nan"),
-                "total_test_duration": tot_d,
-                "selected_test_duration": sel_d,
-            })
-        s_df = pd.DataFrame(seed_agg)
-        for (method, alpha), grp in s_df.groupby(["method", "alpha"], sort=True):
+        raw_with_bucket = raw_df.copy()
+        if has_explicit_scope:
+            raw_with_bucket["_scope_bucket"] = raw_with_bucket["guarantee_scope"].fillna("unknown").astype(str).map(_guarantee_scope_bucket)
+        else:
+            raw_with_bucket["_scope_bucket"] = "mixed_or_unknown"
+
+        for (method, alpha), grp in raw_with_bucket.groupby(["method", "alpha"], sort=True):
+            g_scope_all = _resolve_guarantee_scope(grp)
+            g_bucket_all = _guarantee_scope_bucket(g_scope_all)
+            agg_all = _weighted_savings_agg(grp, g_scope_all, g_bucket_all, has_explicit_scope)
             rows.append({
                 "row_type": "duration_weighted_overall",
                 "project": "ALL_DURATION_WEIGHTED",
                 "method": method,
-                "guarantee_type": grp["guarantee_type"].iloc[0],
+                "guarantee_type": grp["guarantee_type"].iloc[0] if "guarantee_type" in grp.columns else METHOD_ROLES.get(method, "baseline"),
+                "guarantee_scope": g_scope_all,
+                "guarantee_scope_bucket": g_bucket_all,
                 "alpha": float(alpha),
-                "pct_tests_selected": float(grp["pct_tests_selected"].mean()),
-                "pct_duration_saved": float(grp["pct_duration_saved"].mean()),
-                "cmr": float(grp["cmr"].mean()),
-                "total_test_duration": float(grp["total_test_duration"].mean()),
-                "selected_test_duration": float(grp["selected_test_duration"].mean()),
+                **agg_all,
             })
+
+            for sb, sgrp in grp.groupby("_scope_bucket", sort=True):
+                sub_scope = _resolve_guarantee_scope(sgrp)
+                agg_sb = _weighted_savings_agg(sgrp, sub_scope, sb, has_explicit_scope)
+                rows.append({
+                    "row_type": "scope_stratified_duration_weighted",
+                    "project": f"SCOPE_DW:{sb}",
+                    "method": method,
+                    "guarantee_type": grp["guarantee_type"].iloc[0] if "guarantee_type" in grp.columns else METHOD_ROLES.get(method, "baseline"),
+                    "guarantee_scope": sub_scope,
+                    "guarantee_scope_bucket": sb,
+                    "alpha": float(alpha),
+                    **agg_sb,
+                })
 
     return pd.DataFrame(rows)
 
@@ -1471,6 +1959,7 @@ def run_rolling(
         prob_calib_frac=PROB_CALIB_FRAC,
         conf_calib_frac=CONF_CALIB_FRAC,
         test_frac=0.15,
+        timeline_indices=df.attrs.get("timeline_indices"),
     )
     rows: list[dict] = []
     for win_idx, (train_df, prob_calib_df, conf_calib_df, test_df) in enumerate(splits):
@@ -1520,15 +2009,36 @@ def run_rolling(
                         "protocol": "rolling_expanding",
                         "status": "skipped",
                         "calibration_status": "skipped",
+                        "selection_status": "skipped",
+                        "threshold_available": False,
+                        "calibration_threshold_available": False,
+                        "fallback_executed": False,
+                        "guarantee_scope": "skipped",
+                        "full_ci_guarantee_eligible": False,
                         "skip_reason": skip_reason,
                         "n_def_conf": n_def_conf,
-                        "n_def_test": n_def_test,
+                        "n_def_test": 0,
                         "n_missed_test": 0,
+                        "n_defective_full_ci_universe": n_def_test,
+                        "n_inapplicable_defective_commits": 0,
+                        "n_sole_unresolved_partial_defective_commits": 0,
+                        "unresolved_positive_commits": 0,
+                        "inapplicable_defective_commit_ids": "",
                         "defective_test_commit_ids": "",
                         "missed_test_commit_ids": "",
                         "min_def_conf_nonzero": min_n,
                         "sufficient_for_nonzero_threshold": bool(n_def_conf >= min_n),
                         "cmr": float("nan"),
+                        "cmr_applicable": float("nan"),
+                        "cmr_full_ci_applicable": float("nan"),
+                        "cmr_conditional_static_subset": float("nan"),
+                        "cmr_worst_case_full_ci": float("nan"),
+                        "unresolved_sole_defect_lower_bound": float("nan"),
+                        "inapplicable_commits": 0,
+                        "abstained_commits": 0,
+                        "exact_budget_saving": float("nan"),
+                        "partial_observed_budget_saving": float("nan"),
+                        "duration_coverage": float("nan"),
                         "cmr_clopper_pearson_one_sided_upper_95": float("nan"),
                         "cmr_clopper_pearson_two_sided_low": float("nan"),
                         "cmr_clopper_pearson_two_sided_high": float("nan"),
@@ -1578,46 +2088,110 @@ def run_rolling(
             probs_conf, _ = _predict_split_probs(model, calibrator, conf_calib_df, FEATURE_COLS)
             probs_test, _ = _predict_split_probs(model, calibrator, test_df, FEATURE_COLS)
 
+            app_test_map = get_commit_applicability_map(test_df)
+            app_conf_map = get_commit_applicability_map(conf_calib_df)
+            pre_scores_w = compute_conformal_scores(conf_calib_df, probs_conf, return_metadata=True, app_map=app_conf_map)
+            pre_risks_w = compute_residual_risk_samples(conf_calib_df, probs_conf, app_map=app_conf_map)
+            has_cidx_t = len(test_df) > 0 and "commit_idx" in test_df.columns
+            if has_cidx_t:
+                app_lookup_t = {k: bool(v.get("is_applicable", True)) for k, v in app_test_map.items()}
+                row_app_test = np.array(
+                    [app_lookup_t.get(int(c) if isinstance(c, (int, np.integer)) else c, True) for c in test_df["commit_idx"].to_numpy()],
+                    dtype=bool,
+                )
+            else:
+                row_app_test = np.ones(len(test_df), dtype=bool)
+            cand_mask_test = _candidate_mask(test_df)
+            selectable_app_cand_t = cand_mask_test & row_app_test
+            probs_test_eval = np.where(selectable_app_cand_t, np.asarray(probs_test, dtype=float), 0.0)
+            eff_dur_col_w = "actual_duration_total" if "actual_duration_total" in test_df.columns else "actual_duration"
+            use_sha_id = "commit" in test_df.columns
+
             for alpha in ALPHAS:
-                scores = compute_conformal_scores(conf_calib_df, probs_conf)
-                lambda_ = compute_global_threshold(scores, alpha)
-                tau = compute_tau_residual(conf_calib_df, probs_conf, alpha)
-                min_n = min_defective_for_nonzero_threshold(alpha)
-                suff = bool(n_def_conf >= min_n)
-                cal_status = "ok" if suff else "insufficient_for_nonzero_threshold"
+                cal_g = calibrate_global_conformal(
+                    conf_calib_df, probs_conf, alpha,
+                    app_map=app_conf_map, precomputed_scores=pre_scores_w,
+                )
+                cal_r = calibrate_residual_conformal(
+                    conf_calib_df, probs_conf, alpha,
+                    app_map=app_conf_map, precomputed_scores=pre_scores_w, precomputed_risks=pre_risks_w,
+                )
+                lambda_ = float(cal_g["threshold"])
+                tau = float(cal_r["threshold"])
+                thr_ok_g = bool(
+                    cal_g["threshold_available"]
+                    and np.isfinite(lambda_)
+                    and not str(cal_g["calibration_status"]).startswith("unavailable")
+                )
+                thr_ok_r = bool(
+                    cal_r["threshold_available"]
+                    and np.isfinite(tau)
+                    and not str(cal_r["calibration_status"]).startswith("unavailable")
+                )
+                lam_eff = lambda_ if thr_ok_g else float("nan")
+                tau_eff = tau if thr_ok_r else float("nan")
 
-                for m_name, sel_df in [
-                    ("global_conformal", select_tests_global(test_df, probs_test, lambda_)),
-                    ("residual_risk", select_tests_residual_all_commits(test_df, probs_test, tau)),
+                sel_g_df = select_tests_global(test_df, probs_test_eval, lam_eff, app_map=app_test_map) if thr_ok_g else test_df.iloc[:0]
+                sel_r_df = select_tests_residual_all_commits(test_df, probs_test_eval, tau_eff, app_map=app_test_map) if thr_ok_r else test_df.iloc[:0]
+
+                for m_name, sel_df, thr_ok, cal_obj in [
+                    ("global_conformal", sel_g_df, thr_ok_g, cal_g),
+                    ("residual_risk", sel_r_df, thr_ok_r, cal_r),
                 ]:
-                    mask = test_df.index.isin(sel_df.index)
-                    def_sub = test_df[test_df["label"] == 1]
-                    use_sha_id = "commit" in test_df.columns
-                    def_commit_ids: list[str] = []
-                    missed_commit_ids: list[str] = []
-                    n_def_w = int(def_sub["commit_idx"].nunique())
-                    n_missed_w = 0
-                    if n_def_w > 0:
-                        sel_series = pd.Series(mask, index=test_df.index)
-                        for cid in np.sort(def_sub["commit_idx"].unique()):
-                            grp_c = def_sub[def_sub["commit_idx"] == cid]
-                            cid_key = (
-                                str(grp_c["commit"].iloc[0])
-                                if use_sha_id
-                                else f"idx:{int(cid)}"
-                            )
-                            def_commit_ids.append(cid_key)
-                            if not sel_series.loc[grp_c.index].any():
-                                n_missed_w += 1
-                                missed_commit_ids.append(cid_key)
+                    n_def_conf_valid = int(cal_obj["n_def_conf_calib_valid"])
+                    min_n = int(cal_obj["min_def_conf_nonzero"])
+                    suff = bool(cal_obj["sufficient_for_nonzero_threshold"])
+                    cal_status = str(cal_obj["calibration_status"])
 
-                    cmr_val, ci_low, ci_high = compute_wilson_ci_counts(n_missed_w, n_def_w)
-                    _, exact_lo, exact_hi, upper_95 = compute_exact_binomial_ci_counts(n_missed_w, n_def_w)
-                    budget = compute_budget_saved(
+                    if thr_ok:
+                        mask = test_df.index.isin(sel_df.index) & selectable_app_cand_t
+                        abstain_flag = False
+                    else:
+                        mask = np.zeros(len(test_df), dtype=bool)
+                        abstain_flag = True
+
+                    ev_w = evaluate_selection(
                         test_df,
                         mask,
-                        duration_col=("actual_duration_total" if "actual_duration_total" in test_df.columns else "actual_duration"),
+                        m_name,
+                        alpha,
+                        duration_col=eff_dur_col_w,
+                        order_by="prob",
+                        threshold_unavailable=(not thr_ok),
+                        abstain_all=abstain_flag,
+                        app_map=app_test_map,
+                        probs_arr=probs_test_eval,
                     )
+
+                    def_app_sub = test_df[row_app_test & (test_df["label"] == 1)] if "label" in test_df.columns else test_df.iloc[:0]
+                    def_inapp_sub = test_df[(~row_app_test) & (test_df["label"] == 1)] if "label" in test_df.columns else test_df.iloc[:0]
+
+                    def_commit_ids: list[str] = []
+                    missed_commit_ids: list[str] = []
+                    if len(def_app_sub) > 0:
+                        sel_series = pd.Series(mask, index=test_df.index)
+                        for cid in np.sort(def_app_sub["commit_idx"].unique()):
+                            grp_c = def_app_sub[def_app_sub["commit_idx"] == cid]
+                            cid_key = str(grp_c["commit"].iloc[0]) if use_sha_id else f"idx:{int(cid)}"
+                            def_commit_ids.append(cid_key)
+                            if (not abstain_flag) and (not sel_series.loc[grp_c.index].any()):
+                                missed_commit_ids.append(cid_key)
+
+                    inapp_def_commit_ids: list[str] = []
+                    if len(def_inapp_sub) > 0:
+                        for cid in np.sort(def_inapp_sub["commit_idx"].unique()):
+                            grp_i = def_inapp_sub[def_inapp_sub["commit_idx"] == cid]
+                            inapp_def_commit_ids.append(str(grp_i["commit"].iloc[0]) if use_sha_id else f"idx:{int(cid)}")
+
+                    n_def_w = int(ev_w["n_defective_commits"])
+                    n_missed_w = int(ev_w["n_missed_defective_commits"])
+                    upper_95 = float(ev_w["cmr_clopper_pearson_one_sided_upper_95"])
+                    exact_lo = float(ev_w["cmr_clopper_pearson_two_sided_low"])
+                    exact_hi = float(ev_w["cmr_clopper_pearson_two_sided_high"])
+                    ci_low = float(ev_w["cmr_wilson_two_sided_low"])
+                    ci_high = float(ev_w["cmr_wilson_two_sided_high"])
+                    cmr_val = float(ev_w["cmr"])
+                    unres_pos_commits = int(ev_w["n_inapplicable_defective_commits"] + ev_w["n_sole_unresolved_partial_defective_commits"])
 
                     rows.append({
                         "project": project,
@@ -1629,16 +2203,38 @@ def run_rolling(
                         "alpha": alpha,
                         "protocol": "rolling_expanding",
                         "status": "ok",
+                        "selection_status": ev_w["selection_status"],
+                        "threshold_available": bool(thr_ok),
                         "calibration_status": cal_status,
+                        "calibration_scope": cal_obj["calibration_scope"],
+                        "calibration_threshold_available": bool(thr_ok),
+                        "fallback_executed": False,
+                        "guarantee_scope": str(ev_w["guarantee_scope"]),
+                        "full_ci_guarantee_eligible": bool(ev_w["full_ci_guarantee_eligible"]),
                         "skip_reason": "",
-                        "n_def_conf": n_def_conf,
+                        "n_def_conf": n_def_conf_valid,
+                        "n_def_conf_total": n_def_conf,
+                        "n_def_conf_excluded_unresolved": int(cal_obj["n_def_conf_calib_excluded_unresolved"]),
                         "n_def_test": n_def_w,
                         "n_missed_test": n_missed_w,
+                        "n_defective_full_ci_universe": int(ev_w["n_defective_full_ci_universe"]),
+                        "n_defective_applicable": int(ev_w["n_defective_applicable"]),
+                        "n_defective_full_ci_applicable": int(ev_w["n_defective_full_ci_applicable"]),
+                        "n_defective_conditional_static": int(ev_w["n_defective_conditional_static"]),
+                        "n_inapplicable_defective_commits": int(ev_w["n_inapplicable_defective_commits"]),
+                        "n_sole_unresolved_partial_defective_commits": int(ev_w["n_sole_unresolved_partial_defective_commits"]),
+                        "unresolved_positive_commits": unres_pos_commits,
+                        "unresolved_sole_defect_lower_bound": float(ev_w["unresolved_sole_defect_lower_bound"]),
+                        "inapplicable_defective_commit_ids": ";".join(inapp_def_commit_ids),
                         "defective_test_commit_ids": ";".join(def_commit_ids),
                         "missed_test_commit_ids": ";".join(missed_commit_ids),
                         "min_def_conf_nonzero": min_n,
                         "sufficient_for_nonzero_threshold": suff,
                         "cmr": cmr_val,
+                        "cmr_applicable": float(ev_w["cmr_applicable"]),
+                        "cmr_full_ci_applicable": float(ev_w["cmr_full_ci_applicable"]),
+                        "cmr_conditional_static_subset": float(ev_w["cmr_conditional_static_subset"]),
+                        "cmr_worst_case_full_ci": float(ev_w["cmr_worst_case_full_ci"]),
                         "cmr_clopper_pearson_one_sided_upper_95": upper_95,
                         "cmr_clopper_pearson_two_sided_low": exact_lo,
                         "cmr_clopper_pearson_two_sided_high": exact_hi,
@@ -1649,21 +2245,31 @@ def run_rolling(
                         "cmr_exact_ci_low": exact_lo,
                         "cmr_exact_ci_high": exact_hi,
                         "cmr_upper_95": upper_95,
-                        "meets_test_criteria": _meets_test_criterion(upper_95, alpha, n_def_w),
+                        "meets_test_criteria": (_meets_test_criterion(upper_95, alpha, n_def_w) if (not abstain_flag and np.isfinite(cmr_val)) else False),
                         "meets_min_test_defects_for_zero_miss": bool(n_def_w >= _required_test_defects_for_u95(alpha)),
-                        "pct_tests_selected": budget["pct_tests_selected"],
-                        "pct_duration_saved": budget["pct_duration_saved"],
-                        "n_selected_unknown_duration": budget["n_selected_unknown_duration"],
-                        "pct_selected_unknown_duration": budget["pct_selected_unknown_duration"],
-                        "n_selected_partial_unknown_duration": budget["n_selected_partial_unknown_duration"],
-                        "n_total_partial_unknown_duration": budget["n_total_partial_unknown_duration"],
-                        "total_attempts": budget["total_attempts"],
-                        "selected_attempts": budget["selected_attempts"],
-                        "extra_retry_attempts_selected": budget["extra_retry_attempts_selected"],
-                        "pct_attempts_selected": budget["pct_attempts_selected"],
-                        "lambda": lambda_,
-                        "tau": tau,
-                        "cmr_minus_alpha": cmr_val - alpha,
+                        "pct_tests_selected": ev_w["pct_tests_selected"],
+                        "pct_duration_saved": ev_w["pct_duration_saved"],
+                        "exact_budget_saving": ev_w["exact_budget_saving"],
+                        "partial_observed_budget_saving": ev_w["partial_observed_budget_saving"],
+                        "duration_coverage": ev_w["duration_coverage"],
+                        "budget_saving_on_applicable": ev_w["budget_saving_on_applicable"],
+                        "valid_selection_commits": ev_w["valid_selection_commits"],
+                        "inapplicable_commits": ev_w["inapplicable_commits"],
+                        "abstained_commits": ev_w["abstained_commits"],
+                        "inapplicable_commit_rate": ev_w["inapplicable_commit_rate"],
+                        "unknown_full_ci_runtime_count": ev_w["unknown_full_ci_runtime_count"],
+                        "applicable_unknown_runtime_count": ev_w["applicable_unknown_runtime_count"],
+                        "n_selected_unknown_duration": ev_w["n_selected_unknown_duration"],
+                        "pct_selected_unknown_duration": ev_w["pct_selected_unknown_duration"],
+                        "n_selected_partial_unknown_duration": ev_w["n_selected_partial_unknown_duration"],
+                        "n_total_partial_unknown_duration": ev_w["n_total_partial_unknown_duration"],
+                        "total_attempts": ev_w["total_attempts"],
+                        "selected_attempts": ev_w["selected_attempts"],
+                        "extra_retry_attempts_selected": ev_w["extra_retry_attempts_selected"],
+                        "pct_attempts_selected": ev_w["pct_attempts_selected"],
+                        "lambda": lam_eff,
+                        "tau": tau_eff,
+                        "cmr_minus_alpha": (cmr_val - alpha) if (not abstain_flag and np.isfinite(cmr_val)) else float("nan"),
                     })
         except Exception as e:
             print(f"    [rolling] window {win_idx} FAILED: {e}", flush=True)
@@ -1681,15 +2287,36 @@ def run_rolling(
                         "protocol": "rolling_expanding",
                         "status": "failed",
                         "calibration_status": "failed",
+                        "selection_status": "failed",
+                        "threshold_available": False,
+                        "calibration_threshold_available": False,
+                        "fallback_executed": False,
+                        "guarantee_scope": "failed",
+                        "full_ci_guarantee_eligible": False,
                         "skip_reason": str(e),
                         "n_def_conf": n_def_conf,
-                        "n_def_test": n_def_test,
+                        "n_def_test": 0,
                         "n_missed_test": 0,
+                        "n_defective_full_ci_universe": n_def_test,
+                        "n_inapplicable_defective_commits": 0,
+                        "n_sole_unresolved_partial_defective_commits": 0,
+                        "unresolved_positive_commits": 0,
+                        "inapplicable_defective_commit_ids": "",
                         "defective_test_commit_ids": "",
                         "missed_test_commit_ids": "",
                         "min_def_conf_nonzero": min_n,
                         "sufficient_for_nonzero_threshold": bool(n_def_conf >= min_n),
                         "cmr": float("nan"),
+                        "cmr_applicable": float("nan"),
+                        "cmr_full_ci_applicable": float("nan"),
+                        "cmr_conditional_static_subset": float("nan"),
+                        "cmr_worst_case_full_ci": float("nan"),
+                        "unresolved_sole_defect_lower_bound": float("nan"),
+                        "inapplicable_commits": 0,
+                        "abstained_commits": 0,
+                        "exact_budget_saving": float("nan"),
+                        "partial_observed_budget_saving": float("nan"),
+                        "duration_coverage": float("nan"),
                         "cmr_clopper_pearson_one_sided_upper_95": float("nan"),
                         "cmr_clopper_pearson_two_sided_low": float("nan"),
                         "cmr_clopper_pearson_two_sided_high": float("nan"),
@@ -1764,27 +2391,38 @@ def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
         if "window" in grp.columns:
             grp = grp.drop_duplicates(subset=["window"], keep="first")
 
-        raw_def_sum = int(grp["n_def_test"].sum())
-        has_id_cols = (
-            "defective_test_commit_ids" in grp.columns
-            and "missed_test_commit_ids" in grp.columns
-            and not grp["defective_test_commit_ids"].isna().any()
-            and not grp["missed_test_commit_ids"].isna().any()
-        )
-        if has_id_cols:
-            def_union = set().union(*(_parse_commit_id_set(v) for v in grp["defective_test_commit_ids"]))
-            miss_union = set().union(*(_parse_commit_id_set(v) for v in grp["missed_test_commit_ids"])) & def_union
-            n_def_sum = len(def_union)
-            n_miss_sum = len(miss_union)
-            n_overlap_def = max(0, raw_def_sum - n_def_sum)
-        else:
-            n_def_sum = raw_def_sum
-            n_miss_sum = int(grp["n_missed_test"].sum())
+        fin_grp = grp[grp["cmr"].notna()] if "cmr" in grp.columns else grp
+        if len(fin_grp) == 0:
+            n_def_sum = 0
+            n_miss_sum = 0
             n_overlap_def = 0
+            pooled_cmr = ex_lo = ex_hi = up95 = w_lo = w_hi = float("nan")
+        else:
+            raw_def_sum = int(fin_grp["n_def_test"].sum())
+            has_id_cols = (
+                "defective_test_commit_ids" in fin_grp.columns
+                and "missed_test_commit_ids" in fin_grp.columns
+                and not fin_grp["defective_test_commit_ids"].isna().any()
+                and not fin_grp["missed_test_commit_ids"].isna().any()
+            )
+            if has_id_cols:
+                def_union = set().union(*(_parse_commit_id_set(v) for v in fin_grp["defective_test_commit_ids"]))
+                miss_union = set().union(*(_parse_commit_id_set(v) for v in fin_grp["missed_test_commit_ids"])) & def_union
+                n_def_sum = len(def_union)
+                n_miss_sum = len(miss_union)
+                n_overlap_def = max(0, raw_def_sum - n_def_sum)
+            else:
+                n_def_sum = raw_def_sum
+                n_miss_sum = int(fin_grp["n_missed_test"].sum())
+                n_overlap_def = 0
 
-        pooled_cmr, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(n_miss_sum, n_def_sum)
-        _, w_lo, w_hi = compute_wilson_ci_counts(n_miss_sum, n_def_sum)
-        n_insuff = int((~grp["sufficient_for_nonzero_threshold"].astype(bool)).sum())
+            pooled_cmr, ex_lo, ex_hi, up95 = compute_exact_binomial_ci_counts(n_miss_sum, n_def_sum)
+            _, w_lo, w_hi = compute_wilson_ci_counts(n_miss_sum, n_def_sum)
+
+        insuff_mask = ~grp["sufficient_for_nonzero_threshold"].astype(bool)
+        if "threshold_available" in grp.columns:
+            insuff_mask = insuff_mask | (~grp["threshold_available"].fillna(True).astype(bool))
+        n_insuff = int(insuff_mask.sum())
         min_conf_req = min_defective_for_nonzero_threshold(float(alpha))
         min_test_req = _required_test_defects_for_u95(float(alpha))
         max_conf_w = int(grp["n_def_conf"].max()) if "n_def_conf" in grp.columns else 0
@@ -1794,6 +2432,7 @@ def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
             "method": method,
             "alpha": float(alpha),
             "n_windows_ok": int(len(grp)),
+            "n_windows_with_threshold": int(len(fin_grp)),
             "n_windows_insufficient_threshold": n_insuff,
             "pooled_n_def_test": n_def_sum,
             "pooled_n_missed_test": n_miss_sum,
@@ -1804,12 +2443,12 @@ def aggregate_rolling_per_seed(rolling_df: pd.DataFrame) -> pd.DataFrame:
             "pooled_cmr_clopper_pearson_two_sided_high": ex_hi,
             "pooled_cmr_wilson_two_sided_low": w_lo,
             "pooled_cmr_wilson_two_sided_high": w_hi,
-            "mean_window_cmr": float(grp["cmr"].mean()),
+            "mean_window_cmr": float(fin_grp["cmr"].mean()) if len(fin_grp) > 0 else float("nan"),
             "pct_tests_selected_mean": float(grp["pct_tests_selected"].mean()),
             "pct_duration_saved_mean": float(grp["pct_duration_saved"].mean()),
             "meets_conf_criteria": bool(max_conf_w >= min_conf_req),
-            "meets_test_criteria": _meets_test_criterion(up95, float(alpha), n_def_sum),
-            "meets_min_test_defects_for_zero_miss": bool(n_def_sum >= min_test_req),
+            "meets_test_criteria": (_meets_test_criterion(up95, float(alpha), n_def_sum) if np.isfinite(up95) else False),
+            "meets_min_test_defects_for_zero_miss": bool(n_def_sum >= min_test_req and np.isfinite(pooled_cmr)),
         })
 
     return pd.DataFrame(seed_rows)
@@ -1827,11 +2466,13 @@ def aggregate_rolling_results(rolling_df: pd.DataFrame) -> pd.DataFrame:
 
     out_rows: list[dict] = []
     for (proj, method, alpha), grp in df_seed.groupby(["project", "method", "alpha"], sort=True):
-        worst_idx = grp.sort_values(
+        fin_seed = grp[grp["pooled_cmr"].notna()] if "pooled_cmr" in grp.columns else grp
+        tgt_seed = fin_seed if len(fin_seed) > 0 else grp
+        worst_idx = tgt_seed.sort_values(
             ["pooled_cmr_clopper_pearson_one_sided_upper_95", "pooled_cmr"],
             ascending=False,
         ).index[0]
-        worst = grp.loc[worst_idx]
+        worst = tgt_seed.loc[worst_idx]
         std_cmr = float(grp["pooled_cmr"].std(ddof=1)) if len(grp) > 1 else 0.0
         up95 = float(worst["pooled_cmr_clopper_pearson_one_sided_upper_95"])
         ex_lo = float(worst["pooled_cmr_clopper_pearson_two_sided_low"])
@@ -2366,6 +3007,8 @@ if __name__ == "__main__":
                     sim, df_proj = project_cache[project]
                 else:
                     sim = CIHistorySimulator(RTP_ROOT, project)
+                    if hasattr(sim, "warm_static_inventory"):
+                        sim.warm_static_inventory()
                     df_raw = build_project_data(sim, policy=args.policy)
                     df_proj, _ = filter_valid_pairs(
                         df_raw,

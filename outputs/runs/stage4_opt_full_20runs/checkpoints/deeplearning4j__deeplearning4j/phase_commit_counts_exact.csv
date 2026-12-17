@@ -1,0 +1,17 @@
+project,protocol,window,phase,n_total_commits,n_applicable_commits,n_inapplicable_commits,n_resolved_full_commits,n_resolved_partial_commits,n_unresolved_commits,n_missing_tree_commits,n_defective_all_commits,n_defective_applicable_commits,n_defective_full_ci_commits,n_defective_partial_commits,n_defective_unresolved_commits,n_defective_missing_tree_commits,n_pairs_total,n_pairs_candidate,n_pairs_non_candidate,n_pos_pairs_total,n_pos_pairs_candidate,n_pos_pairs_non_candidate
+deeplearning4j@deeplearning4j,holdout_50_15_15_20,-1,Train,463,456,7,456,0,0,7,22,21,21,0,0,1,11537,11446,91,28,27,1
+deeplearning4j@deeplearning4j,holdout_50_15_15_20,-1,ProbCalib,139,127,12,127,0,0,12,7,7,7,0,0,0,8005,7544,461,7,7,0
+deeplearning4j@deeplearning4j,holdout_50_15_15_20,-1,ConfCalib,139,100,39,100,0,0,39,7,5,5,0,0,2,13173,12786,387,8,6,2
+deeplearning4j@deeplearning4j,holdout_50_15_15_20,-1,Test,186,122,64,122,0,0,64,7,4,4,0,0,3,18742,18115,627,10,7,3
+deeplearning4j@deeplearning4j,rolling_expanding,0,Train,231,228,3,228,0,0,3,10,10,10,0,0,0,3949,3926,23,12,12,0
+deeplearning4j@deeplearning4j,rolling_expanding,0,ProbCalib,139,136,3,136,0,0,3,5,4,4,0,0,1,3637,3592,45,9,8,1
+deeplearning4j@deeplearning4j,rolling_expanding,0,ConfCalib,139,138,1,138,0,0,1,11,11,11,0,0,0,6444,6421,23,11,11,0
+deeplearning4j@deeplearning4j,rolling_expanding,0,Test,139,113,26,113,0,0,26,4,3,3,0,0,1,9377,8757,620,4,3,1
+deeplearning4j@deeplearning4j,rolling_expanding,1,Train,370,364,6,364,0,0,6,15,14,14,0,0,1,7586,7518,68,21,20,1
+deeplearning4j@deeplearning4j,rolling_expanding,1,ProbCalib,139,138,1,138,0,0,1,11,11,11,0,0,0,6444,6421,23,11,11,0
+deeplearning4j@deeplearning4j,rolling_expanding,1,ConfCalib,139,113,26,113,0,0,26,4,3,3,0,0,1,9377,8757,620,4,3,1
+deeplearning4j@deeplearning4j,rolling_expanding,1,Test,139,100,39,100,0,0,39,6,5,5,0,0,1,13972,13632,340,7,6,1
+deeplearning4j@deeplearning4j,rolling_expanding,2,Train,509,502,7,502,0,0,7,26,25,25,0,0,1,14030,13939,91,32,31,1
+deeplearning4j@deeplearning4j,rolling_expanding,2,ProbCalib,139,113,26,113,0,0,26,4,3,3,0,0,1,9377,8757,620,4,3,1
+deeplearning4j@deeplearning4j,rolling_expanding,2,ConfCalib,139,100,39,100,0,0,39,6,5,5,0,0,1,13972,13632,340,7,6,1
+deeplearning4j@deeplearning4j,rolling_expanding,2,Test,140,90,50,90,0,0,50,7,4,4,0,0,3,14078,13563,515,10,7,3

@@ -120,24 +120,86 @@ def _is_test_file(path: str) -> bool:
 # Main feature-engineering functions
 # ---------------------------------------------------------------------------
 
+INVENTORY_METADATA_COLS: List[str] = [
+    "source_tree_available",
+    "commit_inventory_status",
+    "candidate_inventory_status",
+    "inventory_completeness",
+    "inventory_unresolved_reason",
+    "guarantee_scope",
+]
+
+
+def _empty_features_df(meta_by_sha: Optional[dict] = None) -> pd.DataFrame:
+    df_empty = pd.DataFrame(columns=["commit", "commit_idx", "testName"] + FEATURE_COLS + INVENTORY_METADATA_COLS)
+    if meta_by_sha:
+        df_empty.attrs["commit_inventory_metadata"] = dict(meta_by_sha)
+    return df_empty
+
+
 def build_features(
     simulator: "CIHistorySimulator",
     commit_sha: str,
+    allow_unresolved: bool = False,
 ) -> pd.DataFrame:
     """Build feature vectors for all pre-execution candidate tests on one commit.
 
     Uses ``simulator`` public API exclusively - no direct data access.
 
     Returns a DataFrame with one row per (commit, candidate_test) containing
-    feature columns.  Does **not** include ``label`` or ``actual_duration``
-    (those come from ``reveal_ground_truth``).
+    feature columns and non-feature inventory provenance/applicability metadata.
+    Does **not** include ``label`` or ``actual_duration`` (those come from
+    ``reveal_ground_truth``) and never adds metadata to ``FEATURE_COLS``.
     """
+    is_eval = True
+    if hasattr(simulator, "is_commit_evaluable"):
+        is_eval = bool(simulator.is_commit_evaluable(commit_sha))
+
+    commit_meta = (
+        dict(simulator.get_commit_inventory_metadata(commit_sha))
+        if hasattr(simulator, "get_commit_inventory_metadata")
+        else {}
+    )
+    if not allow_unresolved and not is_eval:
+        return _empty_features_df({commit_sha: commit_meta} if commit_meta else None)
+
     ctx = simulator.get_decision_context(commit_sha)
+    if not commit_meta:
+        commit_meta = {
+            "commit": commit_sha,
+            "commit_idx": ctx.commit_order,
+            "is_evaluable": is_eval,
+            "source_tree_available": bool(getattr(ctx, "source_tree_available", True)),
+            "commit_inventory_status": str(getattr(ctx, "commit_inventory_status", "complete_static_inventory")),
+            "inventory_completeness": str(getattr(ctx, "inventory_completeness", "complete")),
+            "inventory_unresolved_reason": str(getattr(ctx, "inventory_unresolved_reason", "")),
+            "guarantee_scope": str(getattr(ctx, "guarantee_scope", "full_ci_applicable")),
+            "selection_applicability": str(getattr(ctx, "selection_applicability", "applicable")),
+            "n_static_included": len(ctx.candidate_tests),
+        }
+
     if not ctx.candidate_tests:
-        return pd.DataFrame(columns=["commit", "commit_idx", "testName"] + FEATURE_COLS)
+        return _empty_features_df({commit_sha: commit_meta})
+
+    rec_status_by_fqcn: dict[str, str] = {}
+    for rec in getattr(ctx, "candidate_inventory_records", ()) or ():
+        prev_stat = rec_status_by_fqcn.get(rec.fqcn)
+        if prev_stat != "observed_historical_test":
+            rec_status_by_fqcn[rec.fqcn] = rec.inventory_status
+
+    src_avail_flag = bool(getattr(ctx, "source_tree_available", commit_meta.get("source_tree_available", True)))
+    c_inv_status = str(getattr(ctx, "commit_inventory_status", commit_meta.get("commit_inventory_status", "complete_static_inventory")))
+    inv_comp = str(getattr(ctx, "inventory_completeness", commit_meta.get("inventory_completeness", "complete")))
+    unres_reason = str(getattr(ctx, "inventory_unresolved_reason", commit_meta.get("inventory_unresolved_reason", "")))
+    g_scope = str(getattr(ctx, "guarantee_scope", commit_meta.get("guarantee_scope", "full_ci_applicable")))
 
     # Use min job_id of this commit as the temporal cut-off for history
-    as_of_job = simulator.get_commit_min_job(commit_sha)
+    if is_eval:
+        as_of_job = simulator.get_commit_min_job(commit_sha)
+    elif hasattr(simulator, "get_timeline_min_job"):
+        as_of_job = simulator.get_timeline_min_job(commit_sha)
+    else:
+        as_of_job = simulator._resolve_commit_as_of_order(commit_sha)[0]
 
     changed_files = ctx.changed_files
     n_changed = ctx.n_changed_files
@@ -295,27 +357,54 @@ def build_features(
             "path_max_overlap": path_max_overlap,
             "co_fail_rate": co_fail_rate,
             "co_fail_support": co_fail_support,
+            # Non-feature inventory completeness & applicability metadata
+            "source_tree_available": src_avail_flag,
+            "commit_inventory_status": c_inv_status,
+            "candidate_inventory_status": rec_status_by_fqcn.get(test_name, "observed_historical_test"),
+            "inventory_completeness": inv_comp,
+            "inventory_unresolved_reason": unres_reason,
+            "guarantee_scope": g_scope,
         })
 
-    return pd.DataFrame(rows)
+    out_df = pd.DataFrame(rows)
+    out_df.attrs["commit_inventory_metadata"] = {commit_sha: commit_meta}
+    return out_df
 
 
 def build_features_batch(
     simulator: "CIHistorySimulator",
     commit_shas: List[str],
     verbose: bool = False,
+    allow_unresolved: bool = False,
+    include_provenance: bool = False,
 ) -> pd.DataFrame:
     """Build features for multiple commits."""
+    if hasattr(simulator, "warm_static_inventory"):
+        simulator.warm_static_inventory(commit_shas)
     parts: list[pd.DataFrame] = []
+    meta_by_sha: dict[str, dict] = {}
     for i, sha in enumerate(commit_shas):
         if verbose and (i + 1) % 100 == 0:
             print(f"  features: {i+1}/{len(commit_shas)}", flush=True)
-        part = build_features(simulator, sha)
+        part = build_features(simulator, sha, allow_unresolved=allow_unresolved)
+        part_meta = part.attrs.get("commit_inventory_metadata")
+        if part_meta:
+            meta_by_sha.update(part_meta)
+        elif hasattr(simulator, "get_commit_inventory_metadata"):
+            meta_by_sha[sha] = simulator.get_commit_inventory_metadata(sha)
         if not part.empty:
             parts.append(part)
     if parts:
-        return pd.concat(parts, ignore_index=True)
-    return pd.DataFrame(columns=["commit", "commit_idx", "testName"] + FEATURE_COLS)
+        res = pd.concat(parts, ignore_index=True)
+        res.attrs["commit_inventory_metadata"] = meta_by_sha
+        if include_provenance:
+            try:
+                from .simulator import attach_inventory_provenance
+            except ImportError:
+                from simulator import attach_inventory_provenance
+            res = attach_inventory_provenance(simulator, res)
+        return res
+    return _empty_features_df(meta_by_sha)
 
 
 # ---------------------------------------------------------------------------

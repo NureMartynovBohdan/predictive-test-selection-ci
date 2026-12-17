@@ -1,0 +1,17 @@
+{
+  "project": "deeplearning4j@deeplearning4j",
+  "seed": 0,
+  "code_root": "c:\\Users\\Bogdan\\Desktop\\\u0412\u0423\u0417\\data maga\\Code_opt",
+  "completed_utc": "2026-12-13T19:28:58Z",
+  "cache_load_seconds": 13.47,
+  "holdout_seconds": 12.1,
+  "rolling_seconds": 10.26,
+  "total_seconds": 22.35,
+  "wall_seconds_with_load": 36.92,
+  "n_holdout_rows": 64,
+  "n_rolling_rows": 24,
+  "n_miss_rows": 8,
+  "selected_calibrator": "isotonic",
+  "bss_iso": -0.007344173068303705,
+  "bss_sigmoid": -0.004278606554129372
+}

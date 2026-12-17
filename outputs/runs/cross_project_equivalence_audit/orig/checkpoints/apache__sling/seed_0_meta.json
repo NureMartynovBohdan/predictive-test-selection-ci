@@ -1,0 +1,17 @@
+{
+  "project": "apache@sling",
+  "seed": 0,
+  "code_root": "c:\\Users\\Bogdan\\Desktop\\\u0412\u0423\u0417\\data maga\\Code",
+  "completed_utc": "2026-12-14T20:52:25Z",
+  "cache_load_seconds": 2722.71,
+  "holdout_seconds": 66924.25,
+  "rolling_seconds": 21723.26,
+  "total_seconds": 88647.5,
+  "wall_seconds_with_load": 91370.47,
+  "n_holdout_rows": 64,
+  "n_rolling_rows": 24,
+  "n_miss_rows": 448,
+  "selected_calibrator": "isotonic",
+  "bss_iso": 0.012593528827772205,
+  "bss_sigmoid": 0.012586364895151192
+}

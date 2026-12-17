@@ -1,0 +1,16 @@
+{
+  "project": "l0rdn1kk0n@wicket-bootstrap",
+  "seed": 3,
+  "completed_utc": "2026-12-16T15:50:05Z",
+  "holdout_seconds": 41.79,
+  "rolling_seconds": 19.31,
+  "total_seconds": 61.16,
+  "n_holdout_rows": 64,
+  "n_rolling_rows": 24,
+  "n_miss_rows": 2,
+  "selected_calibrator": "isotonic",
+  "bss_iso": -1.1132679483212575,
+  "bss_sigmoid": -1.1707802629380195,
+  "code_root": "C:\\Users\\Bogdan\\Desktop\\\u0412\u0423\u0417\\data maga\\Code_opt",
+  "sha256_manifest_verified": true
+}

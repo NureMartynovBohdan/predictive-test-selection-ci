@@ -1,0 +1,9 @@
+project,phase,commits,defective_total,defective_applicable,n_indeterminate,pairs_ambiguous,pairs_confirmed_flaky
+wicket,ConfCalib,95,17,17,17,29,0
+wicket,Test,121,10,10,17,87,0
+sonar,ConfCalib,316,12,12,18,8,0
+sonar,Test,416,8,8,6,3,0
+dl4j,ConfCalib,139,7,5,19,0,0
+dl4j,Test,186,7,4,19,0,0
+sling,ConfCalib,740,107,107,121,0,0
+sling,Test,987,211,211,105,0,0

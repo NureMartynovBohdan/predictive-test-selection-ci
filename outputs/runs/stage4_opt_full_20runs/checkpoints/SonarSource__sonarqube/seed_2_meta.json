@@ -1,0 +1,16 @@
+{
+  "project": "SonarSource@sonarqube",
+  "seed": 2,
+  "completed_utc": "2026-12-16T16:14:28Z",
+  "holdout_seconds": 234.64,
+  "rolling_seconds": 240.24,
+  "total_seconds": 475.55,
+  "n_holdout_rows": 64,
+  "n_rolling_rows": 24,
+  "n_miss_rows": 6,
+  "selected_calibrator": "isotonic",
+  "bss_iso": 0.0005815792287424681,
+  "bss_sigmoid": 0.0005663526036276956,
+  "code_root": "C:\\Users\\Bogdan\\Desktop\\\u0412\u0423\u0417\\data maga\\Code_opt",
+  "sha256_manifest_verified": true
+}

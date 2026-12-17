@@ -1,0 +1,63 @@
+{
+  "project": "SonarSource@sonarqube",
+  "load_seconds": 115.0,
+  "whole_df_label_status_pairs": {
+    "no_new_fail": 2927830,
+    "unobserved_candidate": 160412,
+    "current_skipped": 743,
+    "already_failing": 488,
+    "unknown_parent": 219,
+    "confirmed_new_fail": 194,
+    "ambiguous_current": 28,
+    "ambiguous_current_unknown_env": 20,
+    "ambiguous_cross_job_matrix": 2
+  },
+  "phases": {
+    "ConfCalib": {
+      "n_commits": 316,
+      "n_pairs": 492795,
+      "defective_commits_total": 12,
+      "defective_applicable": 0,
+      "defective_inapplicable": 12,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 0,
+      "commits_applicable": 0,
+      "commits_inapplicable": 2181,
+      "n_indeterminate_commits": 18,
+      "label_status_pairs": {
+        "no_new_fail": 461342,
+        "unobserved_candidate": 31203,
+        "current_skipped": 212,
+        "confirmed_new_fail": 12,
+        "unknown_parent": 10,
+        "already_failing": 8,
+        "ambiguous_current": 4,
+        "ambiguous_current_unknown_env": 4
+      },
+      "n_pairs_ambiguous_all": 8,
+      "n_pairs_confirmed_flaky": 0
+    },
+    "Test": {
+      "n_commits": 416,
+      "n_pairs": 677072,
+      "defective_commits_total": 8,
+      "defective_applicable": 0,
+      "defective_inapplicable": 8,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 0,
+      "commits_applicable": 0,
+      "commits_inapplicable": 2181,
+      "n_indeterminate_commits": 6,
+      "label_status_pairs": {
+        "no_new_fail": 642964,
+        "unobserved_candidate": 33567,
+        "current_skipped": 524,
+        "confirmed_new_fail": 11,
+        "ambiguous_current": 3,
+        "unknown_parent": 3
+      },
+      "n_pairs_ambiguous_all": 3,
+      "n_pairs_confirmed_flaky": 0
+    }
+  }
+}

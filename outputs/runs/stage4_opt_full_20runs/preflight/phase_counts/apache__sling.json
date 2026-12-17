@@ -1,0 +1,63 @@
+{
+  "project": "apache@sling",
+  "load_seconds": 48.5,
+  "whole_df_label_status_pairs": {
+    "unobserved_candidate": 1439334,
+    "no_new_fail": 950493,
+    "current_skipped": 7172,
+    "already_failing": 1946,
+    "ambiguous_cross_job_matrix": 1642,
+    "unknown_parent": 1369,
+    "confirmed_new_fail": 971,
+    "parent_mixed": 103,
+    "ambiguous_current_unknown_env": 3,
+    "ambiguous_current": 2,
+    "parent_skipped": 1
+  },
+  "phases": {
+    "ConfCalib": {
+      "n_commits": 740,
+      "n_pairs": 416166,
+      "defective_commits_total": 107,
+      "defective_applicable": 0,
+      "defective_inapplicable": 107,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 0,
+      "commits_applicable": 0,
+      "commits_inapplicable": 4933,
+      "n_indeterminate_commits": 121,
+      "label_status_pairs": {
+        "unobserved_candidate": 303586,
+        "no_new_fail": 110321,
+        "current_skipped": 1508,
+        "already_failing": 422,
+        "confirmed_new_fail": 168,
+        "unknown_parent": 161
+      },
+      "n_pairs_ambiguous_all": 0,
+      "n_pairs_confirmed_flaky": 0
+    },
+    "Test": {
+      "n_commits": 987,
+      "n_pairs": 630210,
+      "defective_commits_total": 211,
+      "defective_applicable": 0,
+      "defective_inapplicable": 211,
+      "defective_inapp_unresolved_inventory": 0,
+      "defective_inapp_missing_tree": 0,
+      "commits_applicable": 0,
+      "commits_inapplicable": 4933,
+      "n_indeterminate_commits": 105,
+      "label_status_pairs": {
+        "unobserved_candidate": 438916,
+        "no_new_fail": 189938,
+        "current_skipped": 737,
+        "confirmed_new_fail": 235,
+        "already_failing": 214,
+        "unknown_parent": 170
+      },
+      "n_pairs_ambiguous_all": 0,
+      "n_pairs_confirmed_flaky": 0
+    }
+  }
+}

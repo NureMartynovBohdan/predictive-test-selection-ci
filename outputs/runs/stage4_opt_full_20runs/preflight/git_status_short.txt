@@ -1,0 +1,62 @@
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/calibration_summary.csv
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig1_cmr_vs_alpha.pdf
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig1_cmr_vs_alpha.png
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig2_budget_vs_alpha.pdf
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig2_budget_vs_alpha.png
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig3_apfdc_alpha10.pdf
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig3_apfdc_alpha10.png
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig4_reliability_diagram.pdf
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig4_reliability_diagram.png
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig4_reliability_wicket-bootstrap.png
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig5_rolling_cmr.pdf
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig5_rolling_cmr.png
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig6_duration_saved_vs_alpha.pdf
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/figures/fig6_duration_saved_vs_alpha.png
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/miss_analysis.csv
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/results_raw.csv
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/results_rolling.csv
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/results_rolling_pooled.csv
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/results_rolling_pooled_per_seed.csv
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/results_table.csv
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/run_manifest.json
+ D outputs/runs/2026-12-04_17-39_smoke_wicket-bootstrap_seeds1/savings_summary.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/calibration_summary.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig1_cmr_vs_alpha.pdf
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig1_cmr_vs_alpha.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig2_budget_vs_alpha.pdf
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig2_budget_vs_alpha.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig3_apfdc_alpha10.pdf
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig3_apfdc_alpha10.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig4_reliability_deeplearning4j.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig4_reliability_diagram.pdf
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig4_reliability_diagram.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig4_reliability_sling.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig4_reliability_sonarqube.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig4_reliability_wicket-bootstrap.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig5_rolling_cmr.pdf
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig5_rolling_cmr.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig6_duration_saved_vs_alpha.pdf
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/figures/fig6_duration_saved_vs_alpha.png
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/miss_analysis.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/results_raw.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/results_rolling.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/results_rolling_pooled.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/results_rolling_pooled_per_seed.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/results_table.csv
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/run_manifest.json
+ D outputs/runs/2026-12-04_17-59_all4_seeds5/savings_summary.csv
+ M src/conformal.py
+ M src/evaluate.py
+ M src/features.py
+ M src/models.py
+ M src/run_experiment.py
+ M src/simulator.py
+ M tests/test_all.py
+?? outputs/runs/cross_project_equivalence_audit/
+?? outputs/runs/stage2_2_temporal_integrity/
+?? outputs/runs/stage4_opt_experiment/
+?? outputs/runs/stage4_opt_full_20runs/
+?? src/stage2_reconciliation.py
+?? src/stage3_2_deliverables.py
+?? src/stage3_inventory_audit.py
+?? src/static_inventory.py

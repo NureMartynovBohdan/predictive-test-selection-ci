@@ -36,21 +36,47 @@ except ImportError:
 # 4-way chronological split (primary)
 # ---------------------------------------------------------------------------
 
+def _attach_split_inventory_metadata(
+    split_df: pd.DataFrame,
+    source_df: pd.DataFrame,
+    target_commits: set,
+) -> pd.DataFrame:
+    """Slice ``commit_inventory_metadata`` cleanly so even 0-row commits stay in phase."""
+    raw_meta = source_df.attrs.get("commit_inventory_metadata")
+    if raw_meta:
+        split_df.attrs["commit_inventory_metadata"] = {
+            sha: dict(info)
+            for sha, info in raw_meta.items()
+            if int(info.get("commit_idx", -1)) in target_commits
+        }
+    return split_df
+
+
 def chrono_split_4(
     df: pd.DataFrame,
     train_frac: float = 0.50,
     prob_calib_frac: float = 0.15,
     conf_calib_frac: float = 0.15,
+    timeline_indices: Optional[List[int]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Split by ``commit_idx`` into 4 non-overlapping chronological blocks.
 
     Returns ``(train, prob_calib, conf_calib, test)``.
 
     All rows with the same ``commit_idx`` go entirely into ONE split.
+    When ``timeline_indices`` (or ``df.attrs["timeline_indices"]``) is supplied,
+    phase boundaries are anchored to the full chronological commit timeline so
+    that excluding ambiguous/unmapped commits does NOT shift later splits.
     ``ProbCalib`` is used for isotonic regression; ``ConfCalib`` for
     conformal thresholds.  They must **never** overlap.
     """
-    commit_indices = sorted(df["commit_idx"].unique())
+    if timeline_indices is None:
+        timeline_indices = df.attrs.get("timeline_indices")
+    commit_indices = (
+        sorted(set(int(x) for x in timeline_indices))
+        if timeline_indices is not None
+        else sorted(df["commit_idx"].unique())
+    )
     n = len(commit_indices)
 
     n_train = int(np.floor(n * train_frac))
@@ -62,10 +88,10 @@ def chrono_split_4(
     conf_commits  = set(commit_indices[n_prob:n_conf])
     test_commits  = set(commit_indices[n_conf:])
 
-    train = df[df["commit_idx"].isin(train_commits)].copy()
-    prob  = df[df["commit_idx"].isin(prob_commits)].copy()
-    conf  = df[df["commit_idx"].isin(conf_commits)].copy()
-    test  = df[df["commit_idx"].isin(test_commits)].copy()
+    train = _attach_split_inventory_metadata(df[df["commit_idx"].isin(train_commits)].copy(), df, train_commits)
+    prob  = _attach_split_inventory_metadata(df[df["commit_idx"].isin(prob_commits)].copy(), df, prob_commits)
+    conf  = _attach_split_inventory_metadata(df[df["commit_idx"].isin(conf_commits)].copy(), df, conf_commits)
+    test  = _attach_split_inventory_metadata(df[df["commit_idx"].isin(test_commits)].copy(), df, test_commits)
 
     return train, prob, conf, test
 
@@ -111,11 +137,18 @@ def rolling_time_splits(
     prob_calib_frac: float = 0.15,
     conf_calib_frac: float = 0.15,
     test_frac: float = 0.15,
+    timeline_indices: Optional[List[int]] = None,
 ) -> List[Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
     """Generate multiple chronological splits using expanding windows
     with bounded, non-overlapping test windows.
     """
-    commit_indices = sorted(df["commit_idx"].unique())
+    if timeline_indices is None:
+        timeline_indices = df.attrs.get("timeline_indices")
+    commit_indices = (
+        sorted(set(int(x) for x in timeline_indices))
+        if timeline_indices is not None
+        else sorted(df["commit_idx"].unique())
+    )
     n = len(commit_indices)
     if n_splits < 1:
         raise ValueError(f"n_splits must be >= 1, got {n_splits}")
@@ -158,10 +191,10 @@ def rolling_time_splits(
         seen_test_commits.update(test_c)
 
         splits.append((
-            df[df["commit_idx"].isin(train_c)].copy(),
-            df[df["commit_idx"].isin(prob_c)].copy(),
-            df[df["commit_idx"].isin(conf_c)].copy(),
-            df[df["commit_idx"].isin(test_c)].copy(),
+            _attach_split_inventory_metadata(df[df["commit_idx"].isin(train_c)].copy(), df, train_c),
+            _attach_split_inventory_metadata(df[df["commit_idx"].isin(prob_c)].copy(), df, prob_c),
+            _attach_split_inventory_metadata(df[df["commit_idx"].isin(conf_c)].copy(), df, conf_c),
+            _attach_split_inventory_metadata(df[df["commit_idx"].isin(test_c)].copy(), df, test_c),
         ))
 
     return splits

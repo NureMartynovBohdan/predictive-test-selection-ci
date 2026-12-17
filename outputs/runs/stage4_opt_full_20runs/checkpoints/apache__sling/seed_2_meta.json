@@ -1,0 +1,16 @@
+{
+  "project": "apache@sling",
+  "seed": 2,
+  "completed_utc": "2026-12-16T17:17:21Z",
+  "holdout_seconds": 434.79,
+  "rolling_seconds": 431.37,
+  "total_seconds": 866.4,
+  "n_holdout_rows": 64,
+  "n_rolling_rows": 24,
+  "n_miss_rows": 372,
+  "selected_calibrator": "sigmoid",
+  "bss_iso": 0.005584992291908342,
+  "bss_sigmoid": 0.00558315782029617,
+  "code_root": "C:\\Users\\Bogdan\\Desktop\\\u0412\u0423\u0417\\data maga\\Code_opt",
+  "sha256_manifest_verified": true
+}

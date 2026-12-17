@@ -1,0 +1,3 @@
+commit,commit_idx,miss_cause,miss_subcause,guarantee_scope,commit_inventory_status,source_tree_available,n_selected_commit,n_total_cand_commit,n_cand_fail,n_noncand_fail,max_cand_fail_prob,best_cand_fail_rank,has_history_on_cand_fail,project,seed,alpha,method,selected_calibrator
+d92fd3c9cbb0b5be822f33edcad79987f98d8af3,724,empty_prefix,empty_prefix,full_ci_applicable,complete_static_inventory,True,0,41,29,0,0.23369565217391308,1,True,l0rdn1kk0n@wicket-bootstrap,4,0.15,residual_risk,isotonic
+d92fd3c9cbb0b5be822f33edcad79987f98d8af3,724,empty_prefix,empty_prefix,full_ci_applicable,complete_static_inventory,True,0,41,29,0,0.23369565217391308,1,True,l0rdn1kk0n@wicket-bootstrap,4,0.2,residual_risk,isotonic

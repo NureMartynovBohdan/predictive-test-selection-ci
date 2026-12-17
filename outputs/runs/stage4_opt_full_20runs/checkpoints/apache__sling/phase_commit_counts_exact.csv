@@ -1,0 +1,17 @@
+project,protocol,window,phase,n_total_commits,n_applicable_commits,n_inapplicable_commits,n_resolved_full_commits,n_resolved_partial_commits,n_unresolved_commits,n_missing_tree_commits,n_defective_all_commits,n_defective_applicable_commits,n_defective_full_ci_commits,n_defective_partial_commits,n_defective_unresolved_commits,n_defective_missing_tree_commits,n_pairs_total,n_pairs_candidate,n_pairs_non_candidate,n_pos_pairs_total,n_pos_pairs_candidate,n_pos_pairs_non_candidate
+apache@sling,holdout_50_15_15_20,-1,Train,2466,2466,0,2466,0,0,0,269,269,269,0,0,0,995547,994585,962,391,391,0
+apache@sling,holdout_50_15_15_20,-1,ProbCalib,740,740,0,631,109,0,0,171,171,137,34,0,0,361113,360661,452,177,177,0
+apache@sling,holdout_50_15_15_20,-1,ConfCalib,740,740,0,0,740,0,0,107,107,0,107,0,0,416166,415760,406,168,147,21
+apache@sling,holdout_50_15_15_20,-1,Test,987,987,0,0,987,0,0,211,211,0,211,0,0,630210,629109,1101,235,186,49
+apache@sling,rolling_expanding,0,Train,1233,1233,0,1233,0,0,0,134,134,134,0,0,0,441015,440742,273,222,222,0
+apache@sling,rolling_expanding,0,ProbCalib,740,740,0,740,0,0,0,65,65,65,0,0,0,322123,321869,254,92,92,0
+apache@sling,rolling_expanding,0,ConfCalib,740,740,0,740,0,0,0,97,97,97,0,0,0,350866,350213,653,107,107,0
+apache@sling,rolling_expanding,0,Test,740,740,0,384,356,0,0,188,188,110,78,0,0,374085,373757,328,191,191,0
+apache@sling,rolling_expanding,1,Train,1973,1973,0,1973,0,0,0,199,199,199,0,0,0,763138,762611,527,314,314,0
+apache@sling,rolling_expanding,1,ProbCalib,740,740,0,740,0,0,0,97,97,97,0,0,0,350866,350213,653,107,107,0
+apache@sling,rolling_expanding,1,ConfCalib,740,740,0,384,356,0,0,188,188,110,78,0,0,374085,373757,328,191,191,0
+apache@sling,rolling_expanding,1,Test,740,740,0,0,740,0,0,112,112,0,112,0,0,441002,440626,376,178,157,21
+apache@sling,rolling_expanding,2,Train,2713,2713,0,2713,0,0,0,296,296,296,0,0,0,1114004,1112824,1180,421,421,0
+apache@sling,rolling_expanding,2,ProbCalib,740,740,0,384,356,0,0,188,188,110,78,0,0,374085,373757,328,191,191,0
+apache@sling,rolling_expanding,2,ConfCalib,740,740,0,0,740,0,0,112,112,0,112,0,0,441002,440626,376,178,157,21
+apache@sling,rolling_expanding,2,Test,740,740,0,0,740,0,0,162,162,0,162,0,0,473945,472908,1037,181,132,49
